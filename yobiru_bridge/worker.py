@@ -6,7 +6,7 @@ import logging
 import time
 
 from .codex import AppServer, CodexError
-from .config import Settings, parse_task
+from .config import NO_PROJECT, Settings, parse_task
 from .store import Journal
 from .yobiru import FINAL_STATES, Request, Status, Yobiru, YobiruError
 
@@ -29,7 +29,7 @@ def decision(settings: Settings, request: Request, status: Status) -> str:
     if not settings.allow_replies:
         return "disabled"
     name, body = parse_task(request.text)
-    project = settings.projects.get(name)
+    project = settings.policy(name)
     if not project:
         return "unknown_project"
     if request.peer not in project.peers:
@@ -68,7 +68,7 @@ class Worker:
             return
         status = self.client.status(mid)
         project, task = parse_task(request.text)
-        policy = self.settings.projects.get(project)
+        policy = self.settings.policy(project)
         if (not policy or request.peer not in policy.peers or status.peer != request.peer
                 or request.wake not in ("now", "batch")):
             return
@@ -108,19 +108,18 @@ class Worker:
             if not job:
                 self.journal.claim(mid, digest, project)
             if action == "blocked":
-                result = "blocked", "A text-only task with a project header is required."
+                result = "blocked", "Please provide a non-empty text task without attachments."
             else:
-                result = self._execute(mid, request, project, task)
+                result = self._execute(mid, request, project, policy, task)
                 if not result:
                     return
         self.journal.save(mid, "ready", outcome=result[0], result=result[1])
         self._deliver(mid, self.client.status(mid))
 
-    def _execute(self, mid, request, project, task):
-        policy = self.settings.projects[project]
+    def _execute(self, mid, request, project, policy, task):
         try:
             with self.server(self.settings.codex_exe) as app:
-                pid = app.project_id(policy.path)
+                pid = None if project == NO_PROJECT else app.project_id(policy.path)
                 tid = app.start(policy.path, pid, policy.read_only_shell)
                 # Startup can be slow. Check the actual ledger and current inbox again.
                 if self.client.read(mid) != request:

@@ -12,6 +12,7 @@ allow_replies = false
 [projects.office]
 path = '~/Documents/office'
 # 从 preview 核对后复制 peer，pull 使用 node:...，push 通常为完整主机名。
+# 已授权设备也能发起无项目任务。所有线程均可实时 Web 搜索，命令行保持断网。
 peers = ['replace-with-verified-peer.invalid']
 read_only_shell = false
 

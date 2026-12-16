@@ -7,9 +7,9 @@ import unittest
 from unittest.mock import MagicMock, Mock
 
 from yobiru_bridge.codex import CodexError
-from yobiru_bridge.config import Project, Settings, load, parse_task
+from yobiru_bridge.config import NO_PROJECT, Project, Settings, load, parse_task
 from yobiru_bridge.store import Journal, exclusive, recent
-from yobiru_bridge.worker import Worker
+from yobiru_bridge.worker import Worker, decision
 from yobiru_bridge.yobiru import Request, Status, YobiruError
 
 
@@ -20,8 +20,12 @@ class ConfigTests(unittest.TestCase):
     def test_project_header_cannot_inject_a_path_or_match_free_text(self):
         for header in ("YOBIRU-OFFICE-TASK:", "project: office\n", "项目：office\r\n"):
             self.assertEqual(parse_task(header + " 正文"), ("office", "正文"))
-        for text in ("office 项目", "project: ../../etc\nrun", "please YOBIRU-OFFICE-TASK: run",
-                     "project: office other\nrun", "project: office/sub\nrun"):
+        self.assertEqual(parse_task("\ufeffproject: other\nhello"), ("other", "hello"))
+        for text in ("office 项目", "please YOBIRU-OFFICE-TASK: run", "查天气\n项目：office",
+                     "yobiru-codex-bridge 是什么？"):
+            self.assertEqual(parse_task("  " + text + "\n"), (NO_PROJECT, text))
+        for text in ("project: ../../etc\nrun", "项目：\nrun", "YOBIRU-../office-TASK: run",
+                     "project: office other\nrun", "project: office/sub\nrun", "项目　：other\nrun"):
             self.assertEqual(parse_task(text), ("", ""))
         self.assertEqual(parse_task("YOBIRU-AGENT_EVAL-TASK: ok"), ("agent_eval", "ok"))
 
@@ -116,7 +120,7 @@ class WorkerTests(unittest.TestCase):
     def test_skip_unauthorized_unknown_expired_running_or_terminal(self):
         original = self.req
         for changes in (dict(text="YOBIRU-OTHER-TASK: ok"), dict(text="project: ghost\nhello"),
-                        dict(wake="none"), dict(peer="different"), dict(text="unrouted")):
+                        dict(wake="none"), dict(peer="different"), dict(text="项目：../bad\nrun")):
             self.req = replace(original, **changes)
             self.worker.process(MID)
         self.req = original
@@ -133,6 +137,62 @@ class WorkerTests(unittest.TestCase):
         self.assertIsNone(self.journal.get(MID))
         self.client.respond.assert_not_called()
         self.client.ack.assert_not_called()
+
+    def test_headerless_uses_new_unassigned_thread_and_never_inherits_shell(self):
+        self.settings.projects["office"] = replace(self.settings.projects["office"], read_only_shell=True)
+        self.req = replace(self.req, text="  今天的天气如何？  ")
+        self.assertEqual(decision(self.settings, self.req, self.status), "dispatch")
+        self.worker.process(MID)
+        self.restart()
+        self.worker.process(MID)
+        self.app.project_id.assert_not_called()
+        self.app.start.assert_called_once_with(self.settings.no_project_dir, None, False)
+        self.app.submit.assert_called_once()
+        self.assertEqual(self.app.submit.call_args.args[:2], ("thread-id", "今天的天气如何？"))
+        self.assertEqual(self.responses, ["running", "completed"])
+        self.client.ack.assert_called_once_with(MID)
+        job = self.journal.get(MID)
+        self.assertEqual(job["project"], NO_PROJECT)
+        self.assertIsNone(job["project_id"])
+        self.assertEqual(job["phase"], "done")
+        self.assertEqual(self.app.call.call_args.args[1]["name"], f"Yobiru · {NO_PROJECT} · {MID}")
+
+    def test_untrusted_headerless_or_invalid_explicit_route_never_runs(self):
+        for text, peer, action in (
+            ("hello", "node:9999", "untrusted"),
+            ("project: other\nrun", self.req.peer, "untrusted"),
+            ("project: unknown\nrun", self.req.peer, "unknown_project"),
+            ("YOBIRU--TASK: run", self.req.peer, "unknown_project"),
+            ("项目：无项目\nrun", self.req.peer, "unknown_project"),
+        ):
+            with self.subTest(text=text):
+                self.req = replace(self.req, peer=peer, text=text)
+                self.status = replace(self.status, peer=peer)
+                self.assertEqual(decision(self.settings, self.req, self.status), action)
+                self.worker.process(MID)
+        self.server.assert_not_called()
+        self.client.respond.assert_not_called()
+        self.assertIsNone(self.journal.get(MID))
+
+    def test_projectless_recovery_reuses_exact_turn(self):
+        self.req = replace(self.req, text="simple task")
+        self.app.wait.side_effect = KeyboardInterrupt()
+        with self.assertRaises(KeyboardInterrupt):
+            self.worker.process(MID)
+        self.restart()
+        self.app.recover.return_value = ("completed", "recovered")
+        self.worker.process(MID)
+        self.app.recover.assert_called_once_with("thread-id", "turn-id")
+        self.app.start.assert_called_once()
+        self.app.submit.assert_called_once()
+        self.assertEqual(self.responses, ["running", "completed"])
+
+    def test_blank_task_without_project_blocked_before_model(self):
+        self.req = replace(self.req, text=" \r\n ")
+        self.worker.process(MID)
+        self.server.assert_not_called()
+        self.assertEqual(self.responses, ["blocked"])
+        self.client.ack.assert_called_once()
 
     def test_attachment_blocked_before_model(self):
         self.req = replace(self.req, attachments=True)

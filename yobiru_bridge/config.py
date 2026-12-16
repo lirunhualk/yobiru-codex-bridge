@@ -7,10 +7,13 @@ import re
 import tomllib
 
 NAME = r"[a-z0-9][a-z0-9_-]{0,62}"
+# Display and journal label only. It cannot collide with a configured alias.
+NO_PROJECT = "无项目"
 HEADER = re.compile(
     rf"\A\s*(?:YOBIRU-({NAME})-TASK[：:]|(?:project|项目)[ \t]*[：:][ \t]*({NAME})[ \t]*(?:\r?\n|$))",
     re.IGNORECASE | re.ASCII,
 )
+HEADER_PREFIX = re.compile(r"(?:YOBIRU-[^\r\n]*?-TASK\b|(?:project|项目)\s*[：:])", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -35,12 +38,26 @@ class Settings:
     def state_dir(self):
         return self.yobiru_home / "yobiru-codex-bridge"
 
+    @property
+    def no_project_dir(self):
+        return self.state_dir / "no-project"
+
+    def policy(self, name: str) -> Project | None:
+        if name == NO_PROJECT:
+            # Reuse verified devices, never the shell permission of any project.
+            peers = frozenset(peer for project in self.projects.values() for peer in project.peers)
+            return Project(self.no_project_dir, peers)
+        return self.projects.get(name)
+
 
 def parse_task(text: str) -> tuple[str, str]:
+    text = text.strip().removeprefix("\ufeff").lstrip()
     match = HEADER.match(text)
-    if not match:
-        return "", ""
-    return (match[1] or match[2]).lower(), text[match.end():].strip()
+    if match:
+        return (match[1] or match[2]).lower(), text[match.end():].strip()
+    if HEADER_PREFIX.match(text):
+        return "", ""  # Never downgrade a malformed explicit route.
+    return NO_PROJECT, text
 
 
 def _path(value: str) -> Path:

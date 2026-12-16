@@ -2,6 +2,7 @@
 
 import io
 import json
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -113,7 +114,8 @@ class ProjectTests(unittest.TestCase):
         ]
         self.assertEqual(self.app.project_id(ROOT), "project")
         self.assertEqual(self.app.call.call_args.args[1]["cursor"], "cursor")
-        for projects in ([other], [project, dict(project, id="duplicate")]):
+        for projects in ([other], [project, dict(project, id="duplicate")],
+                         [dict(project, id=None)], [dict(project, id="")]):
             with self.subTest(projects=projects), self.assertRaises(CodexError):
                 self.app.call.side_effect = [{"data": projects}]
                 self.app.project_id(ROOT)
@@ -132,9 +134,51 @@ class ProjectTests(unittest.TestCase):
         config = params["config"]
         for flag in ("apps", "plugins", "hooks", "computer_use", "multi_agent", "shell_tool", "unified_exec"):
             self.assertIs(config["features." + flag], False)
-        self.assertEqual(config["web_search"], "disabled")
+        self.assertEqual(config["web_search"], "live")
+        self.assertIs(config["features.standalone_web_search"], True)
         for name in self.config["config"]["mcp_servers"]:
             self.assertIs(config[f"mcp_servers.{name}.enabled"], False)
+
+    def test_read_only_shell_keeps_web_search_and_denies_command_network(self):
+        self.app.call.side_effect = [self.config, self.response]
+        self.app.start(ROOT, "project", True)
+        params = self.app.call.call_args.args[1]
+        self.assertIs(params["config"]["features.shell_tool"], True)
+        self.assertEqual(params["config"]["web_search"], "live")
+        self.response["sandbox"]["networkAccess"] = True
+        self.app.call.side_effect = [self.config, self.response]
+        with self.assertRaises(CodexError):
+            self.app.start(ROOT, "project", True)
+
+    def test_submit_requires_a_turn_id(self):
+        for turn in ({}, {"id": ""}, {"id": None}):
+            self.app.call.return_value = {"turn": turn}
+            with self.assertRaises(CodexError):
+                self.app.submit("thread", "task", 1)
+
+    def test_no_project_has_no_workspace_or_environment_and_can_search(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "no-project"
+            self.response["thread"].update(projectId=None, cwd=str(path))
+            self.response["runtimeWorkspaceRoots"] = []
+            self.app.call.side_effect = [self.config, self.response]
+            self.assertEqual(self.app.start(path, None, False), "thread")
+            self.assertTrue(path.is_dir())
+            params = self.app.call.call_args.args[1]
+            self.assertNotIn("projectId", params)
+            self.assertEqual(params["runtimeWorkspaceRoots"], [])
+            self.assertEqual(params["environments"], [])
+            self.assertEqual(params["sandbox"], "read-only")
+            self.assertIs(params["config"]["features.shell_tool"], False)
+            self.assertEqual(params["config"]["web_search"], "live")
+            with self.assertRaises(CodexError):
+                self.app.start(path, None, True)
+            for pid, roots in (("unexpected", []), (None, [str(ROOT)]), (None, None)):
+                self.response["thread"]["projectId"] = pid
+                self.response["runtimeWorkspaceRoots"] = roots
+                self.app.call.side_effect = [self.config, self.response]
+                with self.assertRaises(CodexError):
+                    self.app.start(path, None, False)
 
     def test_ambiguous_mcp_name_prevents_start(self):
         self.app.call.return_value = {"config": {"mcp_servers": {"ambiguous.name": {}}}}

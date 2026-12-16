@@ -1,4 +1,4 @@
-"""Explicit opt-in. Uses a real local Codex turn, never the user's Yobiru inbox."""
+"""Explicit opt-in. Uses real local Codex turns, never the user's Yobiru inbox."""
 
 import json
 import os
@@ -13,10 +13,19 @@ from yobiru_bridge.codex import AppServer, find_codex
 from yobiru_bridge.store import recent
 
 
-@unittest.skipUnless(os.getenv("BRIDGE_LIVE_CODEX") == "1" and os.getenv("YOBIRU_TEST_CLI"),
-                     "live Codex smoke test requires explicit opt-in")
+@unittest.skipUnless(os.getenv("YOBIRU_TEST_CLI"), "set YOBIRU_TEST_CLI for live tests")
 class LiveTest(unittest.TestCase):
+    @unittest.skipUnless(os.getenv("BRIDGE_LIVE_CODEX") == "1", "live Codex test requires opt-in")
     def test_roundtrip(self):
+        self._roundtrip(project=True, search=False)
+
+    @unittest.skipUnless(os.getenv("BRIDGE_LIVE_SEARCH") == "1", "live Web search requires opt-in")
+    def test_web_search(self):
+        for project in (False, True):
+            with self.subTest(project=project):
+                self._roundtrip(project=project, search=True)
+
+    def _roundtrip(self, *, project, search):
         cli = Path(os.environ["YOBIRU_TEST_CLI"]).resolve()
         core = runpy.run_path(str(cli.with_name("tailmsg.py")))
         root = Path(__file__).resolve().parents[1]
@@ -24,14 +33,20 @@ class LiveTest(unittest.TestCase):
             home = Path(tmp)
             (home / "config.json").write_text('{"agents":{"codex":{}}}', encoding="utf-8")
             ctx = core["Ctx"](home)
-            mid = "0123456789abcdef"
+            mid = "0123456789abcdef" if project else "fedcba9876543210"
             stamp = core["iso"](core["now_utc"]())
             node = core["stable_peer_id"]("bridge-test")
+            task = "YOBIRU-BRIDGE-TASK: " if project else ""
+            if search:
+                task += ("Use built-in Web search once to find the official OpenAI Codex App Server guide. "
+                         "If found, return JSON with state completed and text exactly BRIDGE-OK.")
+            else:
+                task += ("Local Yobiru Bridge smoke test. Use no tools. "
+                         "Return JSON with state completed and text exactly BRIDGE-OK.")
             env = {
                 "v": 1, "id": mid, "from": node, "to": "local.example.ts.net",
                 "ts": stamp, "kind": "request", "agent": "codex", "wake": "batch",
-                "text": "YOBIRU-BRIDGE-TASK: Local Yobiru Bridge smoke test. Use no tools. "
-                        "Return JSON with state completed and text exactly BRIDGE-OK.",
+                "text": task,
                 "request": {"timeout_seconds": 300, "reply_port": 7766, "transport": "pull", "uploads": []},
             }
             received = dict(at=stamp, peer=dict(node=node, stable_id="bridge-test", dns_name="test.example.ts.net"),
@@ -60,8 +75,17 @@ class LiveTest(unittest.TestCase):
             subprocess.run(command + ["once"], cwd=root, check=True, timeout=45)
             self.assertEqual(recent(home / "yobiru-codex-bridge"), jobs)
             with AppServer(find_codex()) as app:
-                pid = app.project_id(root)
+                pid = app.project_id(root) if project else None
                 self.assertEqual(job["project_id"], pid)
-                page = app.call("thread/list", {"projectId": pid, "limit": 100})
-                self.assertIn(job["thread_id"], [t["id"] for t in page["data"] if t.get("projectId") == pid])
+                if project:
+                    page = app.call("thread/list", {"projectId": pid, "limit": 100})
+                    self.assertIn(job["thread_id"], [t["id"] for t in page["data"] if t.get("projectId") == pid])
+                if search:
+                    thread = app.call("thread/read", {
+                        "threadId": job["thread_id"], "includeTurns": True,
+                    })["thread"]
+                    self.assertEqual(thread["id"], job["thread_id"])
+                    self.assertEqual(thread.get("projectId"), pid)
+                    self.assertEqual([t["id"] for t in thread["turns"]], [job["turn_id"]])
+                    self.assertIn("webSearch", [item["type"] for item in thread["turns"][0]["items"]])
                 self.assertEqual(app.recover(job["thread_id"], job["turn_id"]), ("completed", "BRIDGE-OK"))

@@ -11,7 +11,7 @@ import sys
 import time
 
 from .codex import AppServer, CodexError, find_codex
-from .config import load, parse_task
+from .config import NO_PROJECT, load, parse_task
 from .store import Journal, exclusive, recent
 from .worker import Worker, decision
 from .yobiru import Yobiru, YobiruError
@@ -34,6 +34,8 @@ def doctor(settings, client):
             account = app.call("account/read", {"refreshToken": False})
         if not account.get("account"):
             raise CodexError("Sign into the local Codex App first")
+        app.start(settings.no_project_dir, None, False, ephemeral=True)
+        show(project=NO_PROJECT, project_id=None, read_only_shell=False, check="ok")
         for name, project in settings.projects.items():
             pid = app.project_id(project.path)
             app.start(project.path, pid, project.read_only_shell, ephemeral=True)
