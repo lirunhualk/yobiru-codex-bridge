@@ -1,0 +1,179 @@
+"""Serial dispatcher. Only the bridge owns Yobiru progress, final result and ack."""
+
+import hashlib
+import json
+import logging
+import time
+
+from .codex import AppServer, CodexError
+from .config import Settings, parse_task
+from .store import Journal
+from .yobiru import FINAL_STATES, Request, Status, Yobiru, YobiruError
+
+log = logging.getLogger(__name__)
+
+
+def expired(status: Status):
+    return status.overdue or status.state == "timed_out" or status.deadline <= time.time()
+
+
+def decision(settings: Settings, request: Request, status: Status) -> str:
+    if request.peer != status.peer or request.wake not in ("batch", "now"):
+        return "unverified"
+    if status.state in FINAL_STATES:
+        return "terminal"
+    if expired(status):
+        return "expired"
+    if status.state != "received" or status.started:
+        return "already_started"
+    if not settings.allow_replies:
+        return "disabled"
+    name, body = parse_task(request.text)
+    project = settings.projects.get(name)
+    if not project:
+        return "unknown_project"
+    if request.peer not in project.peers:
+        return "untrusted"
+    if not body or request.attachments:
+        return "blocked"
+    return "dispatch"
+
+
+def fingerprint(request: Request):
+    data = [request.peer, request.text, request.attachments]
+    return hashlib.sha256(json.dumps(data).encode()).hexdigest()
+
+
+class Worker:
+    def __init__(self, settings: Settings, client: Yobiru, journal: Journal, server=AppServer):
+        self.settings = settings
+        self.client = client
+        self.journal = journal
+        self.server = server
+
+    def scan(self) -> int:
+        errors = 0
+        for mid in self.client.pending():
+            try:
+                self.process(mid)
+            except Exception as exc:
+                # One bad request must not stall the rest, even on unexpected CLI/RPC changes.
+                log.error("id=%s processing error=%s", mid, type(exc).__name__)
+                errors += 1
+        return errors
+
+    def process(self, mid: str):
+        request = self.client.read(mid)
+        if not request or not self.settings.allow_replies:
+            return
+        status = self.client.status(mid)
+        project, task = parse_task(request.text)
+        policy = self.settings.projects.get(project)
+        if (not policy or request.peer not in policy.peers or status.peer != request.peer
+                or request.wake not in ("now", "batch")):
+            return
+        job = self.journal.get(mid)
+        digest = fingerprint(request)
+        if job and job["fingerprint"] != digest:
+            log.error("id=%s changed request, refusing reuse", mid)
+            return
+        if job and job["phase"] in ("done", "expired"):
+            return
+        if job and job["phase"] in ("ready", "reported"):
+            self._deliver(mid, status)
+            return
+        if status.state in FINAL_STATES:
+            return  # No locally saved result, so someone else owns this request.
+        if expired(status):
+            if job:
+                self.journal.save(mid, "expired")
+            return
+
+        if job and job["phase"] != "preparing":
+            # After a possible submit, never start another turn. Only read the exact saved one.
+            if not job["turn_id"]:
+                if job["phase"] != "uncertain":
+                    self.journal.save(mid, "uncertain")
+                    log.warning("id=%s no confirmed turn id, inspect thread manually", mid)
+                return
+            with self.server(self.settings.codex_exe) as app:
+                result = app.recover(job["thread_id"], job["turn_id"])
+            if not result:
+                self.journal.save(mid, "uncertain")
+                return
+        else:
+            action = decision(self.settings, request, status)
+            if action not in ("dispatch", "blocked"):
+                return
+            if not job:
+                self.journal.claim(mid, digest, project)
+            if action == "blocked":
+                result = "blocked", "A text-only task with a project header is required."
+            else:
+                result = self._execute(mid, request, project, task)
+                if not result:
+                    return
+        self.journal.save(mid, "ready", outcome=result[0], result=result[1])
+        self._deliver(mid, self.client.status(mid))
+
+    def _execute(self, mid, request, project, task):
+        policy = self.settings.projects[project]
+        try:
+            with self.server(self.settings.codex_exe) as app:
+                pid = app.project_id(policy.path)
+                tid = app.start(policy.path, pid, policy.read_only_shell)
+                # Startup can be slow. Check the actual ledger and current inbox again.
+                if self.client.read(mid) != request:
+                    return None
+                status = self.client.status(mid)
+                if decision(self.settings, request, status) != "dispatch":
+                    return None
+                end = min(time.time() + self.settings.timeout_seconds, status.deadline - 3)
+                if end <= time.time():
+                    return None
+                self.journal.save(mid, "dispatching", project_id=pid, thread_id=tid)
+                turn = app.submit(tid, task, end - time.time())
+                self.journal.save(mid, "running", turn_id=turn)
+                log.info("id=%s project=%s thread=%s turn=%s running", mid, project, tid, turn)
+                try:
+                    self.client.respond(mid, "running", "Codex started the requested task.")
+                except YobiruError:
+                    log.warning("id=%s progress unconfirmed, tracking original turn", mid)
+                try:
+                    app.call("thread/name/set", {
+                        "threadId": tid, "name": f"Yobiru · {project} · {mid}",
+                    }, timeout=5)
+                except (CodexError, TimeoutError):
+                    log.warning("id=%s could not set thread name", mid)
+                return app.wait(tid, turn, end - time.time())
+        except (OSError, CodexError) as exc:
+            log.warning("id=%s Codex error=%s", mid, type(exc).__name__)
+            if self.journal.get(mid)["phase"] == "preparing":
+                return "blocked", "The local Codex project or worker is unavailable."
+            self.journal.save(mid, "uncertain")
+            return None
+
+    def _deliver(self, mid, status):
+        job = self.journal.get(mid)
+        request = self.client.read(mid)
+        if (not request or fingerprint(request) != job["fingerprint"]
+                or request.peer != status.peer):
+            return
+        outcome = job["outcome"]
+        if status.state not in FINAL_STATES:
+            if expired(status):
+                self.journal.save(mid, "expired")
+                log.warning("id=%s result retained locally after deadline", mid)
+                return
+            if job["phase"] == "reported" or status.state not in ("received", "running"):
+                return
+            self.client.respond(mid, outcome, job["result"])
+            self.journal.save(mid, "reported")
+            status = self.client.status(mid)
+        if (status.state != outcome or status.peer != request.peer
+                or status.final_text != job["result"]):
+            log.error("id=%s inconsistent terminal state, withholding ack", mid)
+            return
+        self.client.ack(mid)
+        self.journal.save(mid, "done", result=None)
+        log.info("id=%s outcome=%s acknowledged", mid, outcome)

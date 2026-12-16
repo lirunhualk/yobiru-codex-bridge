@@ -1,0 +1,123 @@
+# Yobiru Codex Bridge
+
+在 Windows 用户登录后常驻，定期从本机 [Yobiru](https://github.com/chekusu/yobiru) 收件箱提取带跟踪的任务，按授权项目创建 Codex App 新线程。每个请求只提交一次模型任务，执行进度和结果沿原请求返回。普通消息、回执、过期请求和已在执行的任务不会启动模型。
+
+```text
+Yobiru 接收端 → 本机收件箱 → Bridge → Codex App Server → 指定项目的新线程
+                     ↑         │               │
+                     └─────────┴──── 进度和最终结果
+```
+
+Bridge 使用本机标准输入输出连接 [Codex App Server](https://developers.openai.com/codex/app-server/)，无需开放新端口，也无需操作桌面。每台电脑各运行一份，共用代码，各自配置项目目录和可信设备。
+
+## 准备环境
+
+- 使用 Windows PowerShell 5.1 或 PowerShell 7，以及含 `python.exe` 和 `pythonw.exe` 的 Python 3.11+。本项目只使用标准库。
+- 确认 Yobiru 已安装并能收件，目标 agent 已配置。保留原有 Tailscale 身份认证和接收服务。勿让其他分发器同时处理相同请求。
+- 使用同一 Windows 账号登录 Codex App，先在桌面端添加需要的项目。Bridge 需要支持 `project/list` 和 `thread/start.projectId` 的桌面版。两个接口涉及实验能力，更新后请重跑 `doctor`。
+- 开发时实测 Yobiru 0.7.43、Python 3.14 和桌面版内置 Codex CLI 0.178.0-alpha.5。程序优先查找商店版 Codex 的可执行文件，避免命中旧版 npm 启动器。
+
+## 首次配置
+
+在仓库根目录运行以下命令。已有本机配置时保留原文件。
+
+```powershell
+if (-not (Test-Path -LiteralPath .\bridge.toml)) {
+    Copy-Item -LiteralPath .\bridge.example.toml -Destination .\bridge.toml
+}
+python -m yobiru_bridge projects
+```
+
+1. 编辑 `bridge.toml`。核对 `yobiru_cli` 和 `yobiru_home`，把每个项目的 `path` 改成上一步列出的实际根目录。项目别名使用小写英文、数字、下划线或连字符。找不到项目或有多个匹配时，Bridge 不会猜测目录。
+2. 保持 `allow_replies = false`，运行 `python -m yobiru_bridge preview`。它显示待处理的跟踪请求及路由判断，省略正文，不调用模型、不回复、不确认。可用一条有项目头的测试请求核对身份。
+3. 独立核对发件设备，把输出中的 **peer** 原样填入对应项目的 `peers`。pull 一般是 `node:` 开头的稳定身份，push 通常为完整设备域名。不能用来信正文、显示名、`from_agent` 或通配符授权。
+4. 确定允许这些设备触发本地模型、消耗额度并收到结果后，设 `allow_replies = true`。再次预览，检查所有仍有效的旧请求。启动后符合条件的存量任务也会执行。
+
+```powershell
+python -m yobiru_bridge preview
+python -m yobiru_bridge doctor
+```
+
+`doctor` 检查本机接收配置、Codex 登录、项目绑定和只读权限。它创建临时线程进行检查，不发起模型回合。未开启回复时检查会返回非零退出码，防止误安装。可以用 `python -m yobiru_bridge --config <路径> doctor` 指定其他配置文件。
+
+### 任务格式
+
+对端发送跟踪请求，目标 agent 与配置一致，有效唤醒级别为 `batch` 或 `now`。支持以下三种开头，项目只从首个标记读取。
+
+```text
+YOBIRU-OFFICE-TASK: 请用一句话说明这段文字的重点。正文……
+```
+
+```text
+project: agent_eval
+请分析下列报错并解释可能的原因。报错……
+```
+
+```text
+项目：office
+请只回复 BRIDGE-OK。
+```
+
+没有项目头、未知项目或未授权设备的请求保留待处理。已授权但正文为空或带附件的请求返回 `blocked`。本版只处理文本，既不下载附件也不运行消息中的脚本。
+
+默认 `read_only_shell = false`，适合问答和分析来信中提供的材料。确实需要模型读取本机项目时，可按项目显式设为 `true`，允许 Codex 在只读沙箱内使用命令行。**只读权限仍可能读取项目外的本机文件**，项目目录用于路由，不能当作保密边界。请仅授权可信设备，并使用不含敏感资料的账号和环境。Bridge 要求只读、关闭沙箱网络、禁止交互授权，禁用配置中的 MCP 服务、应用和插件。它不提供自动改代码、部署或提权模式。
+
+## 运行和管理
+
+前台调试可选择单轮扫描或常驻运行。两者都会执行满足条件的请求。按 Ctrl+C 退出前台进程。
+
+```powershell
+python -m yobiru_bridge once
+python -m yobiru_bridge run
+```
+
+确认调试进程已退出后，可以注册当前用户的登录任务。安装会运行 `doctor`，完成后可手动立即启动，也可等下次登录。
+
+```powershell
+.\scripts\windows-task.ps1 Preview -Config .\bridge.toml
+.\scripts\windows-task.ps1 Install -Config .\bridge.toml
+.\scripts\windows-task.ps1 Start
+.\scripts\windows-task.ps1 Status
+python -m yobiru_bridge status
+```
+
+任务名为 `Yobiru-Codex-Bridge`，以当前用户的普通权限运行，使用 `pythonw.exe` 隐藏控制台。可给 Preview 和 Install 加上 `-Python 'C:\Python314\python.exe'`。若脚本被本机默认策略拦截，可按组织规则使用 `powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\scripts\windows-task.ps1 Preview -Config .\bridge.toml`。修改配置或更新代码后请在任务空闲时停止再启动。
+
+```powershell
+.\scripts\windows-task.ps1 Stop
+.\scripts\windows-task.ps1 Uninstall
+```
+
+卸载只移除该登录任务。保留 Yobiru 接收服务、消息、Codex 线程和防重记录。
+
+## 运行状态与恢复
+
+- 每个 Yobiru 数据目录只允许一个 Bridge 进程，任务串行执行。默认每轮结束后等 15 秒，`now` 优先，同级按收件时间处理。单次模型执行默认限时 600 秒，还受原请求截止时间约束。截止前预留少量回执时间，超时尝试中断对应回合。
+- `status` 显示最近 50 条本地记录及项目、线程和回合 ID。可在桌面端查找 `Yobiru · 项目别名 · 请求ID`。登录任务的 `Status` 只反映进程状态。
+- 实际提交前保存线程 ID，拿到回合 ID 后才发 `running`。终态可为 `completed`、`blocked`、`failed` 或 `rejected`。模型结果限 8000 字符。确认 Yobiru 保存的终态和正文与本地一致后才 `ack`。pull 等待对端取回，push 由原接收端的发件队列投递。两种模式下，本地保存成功都不能证明对端已读。
+- 重启后，已知回合通过 `thread/read` 取回结果。提交结果不明时进入 `uncertain`，不再开线程或重发任务。缺少回合 ID 时需按线程 ID 人工核实。已保存结果的 `ready` 或 `reported` 任务仅重试未完成的回执或确认。结果冲突时保留记录，不自动确认。
+- 防重库和轮转日志位于 `<yobiru_home>/yobiru-codex-bridge/`。日志不写来信和模型正文。待回传结果暂存于 SQLite，确认后清除 Bridge 中的结果字段。Codex 和 Yobiru 仍各自保存历史。请保护本机数据目录，勿清库重跑。过期请求需要重新授权并使用新请求 ID。
+
+## 测试
+
+```powershell
+python -m unittest discover -s tests -v
+```
+
+设置 `YOBIRU_TEST_CLI` 后会增加真实 Yobiru 发行包的 push 和 pull 测试，使用临时数据目录，离线检查收件、回执和确认。
+
+```powershell
+$env:YOBIRU_TEST_CLI = "$env:LOCALAPPDATA\Yobiru\0.7.43\plugins\yobiru\scripts\yobiru.py"
+python -m unittest discover -s tests -v
+```
+
+如需完整联调，先把本仓库添加为 Codex App 项目。以下测试会消耗一次真实模型调用，在本项目创建一个可见的自检线程。使用临时 Yobiru 收件箱，不向真实设备发送消息。
+
+```powershell
+$env:BRIDGE_LIVE_CODEX = '1'
+try {
+    python -m unittest discover -s tests -p test_live.py -v
+} finally {
+    Remove-Item Env:BRIDGE_LIVE_CODEX
+}
+```

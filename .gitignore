@@ -221,3 +221,10 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Local bridge policy and runtime data
+bridge.toml
+*.local.toml
+.tailmsg/
+*.sqlite3
+*.sqlite3-*

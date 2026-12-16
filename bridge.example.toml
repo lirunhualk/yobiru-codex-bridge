@@ -1,0 +1,21 @@
+# 复制为 bridge.toml，按本机安装路径和可信设备填写。
+yobiru_cli = '%LOCALAPPDATA%\Yobiru\0.7.43\plugins\yobiru\scripts\yobiru.py'
+yobiru_home = '~/.tailmsg'
+agent = 'codex'
+# 默认自动查找桌面版。仅在找不到或有多个版本时指定绝对路径。
+# codex_exe = 'C:\...\app\resources\codex.exe'
+poll_seconds = 15
+timeout_seconds = 600
+allow_replies = false
+
+# 小写别名对应请求头。路径必须匹配 python -m yobiru_bridge projects 的根目录。
+[projects.office]
+path = '~/Documents/office'
+# 从 preview 核对后复制 peer，pull 使用 node:...，push 通常为完整主机名。
+peers = ['replace-with-verified-peer.invalid']
+read_only_shell = false
+
+# [projects.agent_eval]
+# path = '~/Documents/GitHub/agent_eval'
+# peers = ['other-computer.example.ts.net']
+# read_only_shell = false

@@ -1,0 +1,125 @@
+"""Command-line entry point. Running with no command never consumes messages."""
+
+import argparse
+from contextlib import closing
+from dataclasses import replace
+import json
+import logging
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
+import sys
+import time
+
+from .codex import AppServer, CodexError, find_codex
+from .config import load, parse_task
+from .store import Journal, exclusive, recent
+from .worker import Worker, decision
+from .yobiru import Yobiru, YobiruError
+
+
+def show(**values):
+    if sys.stdout:
+        print(json.dumps(values, ensure_ascii=False), flush=True)
+
+
+def doctor(settings, client):
+    client.check()
+    with AppServer(settings.codex_exe) as app:
+        try:
+            account = app.call("account/read", {"refreshToken": False})
+        except (TimeoutError, CodexError):
+            # Workspace routing can still be starting after initialize.
+            logging.warning("Codex login check unavailable, retrying once")
+            time.sleep(1)
+            account = app.call("account/read", {"refreshToken": False})
+        if not account.get("account"):
+            raise CodexError("Sign into the local Codex App first")
+        for name, project in settings.projects.items():
+            pid = app.project_id(project.path)
+            app.start(project.path, pid, project.read_only_shell, ephemeral=True)
+            show(project=name, project_id=pid, read_only_shell=project.read_only_shell, check="ok")
+    show(agent=settings.agent, state_dir=str(settings.state_dir),
+         allow_replies=settings.allow_replies, codex_exe=str(settings.codex_exe))
+
+
+def preview(settings, client):
+    for mid in client.pending():
+        req = client.read(mid)
+        if not req:
+            show(id=mid, action="unverified")
+            continue
+        status = client.status(mid)
+        show(id=mid, peer=req.peer, dns_name=req.dns_name, wake=req.wake,
+             project=parse_task(req.text)[0], state=status.state,
+             action=decision(settings, req, status))
+
+
+def serve(worker, interval, once):
+    log = logging.getLogger(__name__)
+    log.info("Bridge started")
+    while True:
+        try:
+            errors = worker.scan()
+        except YobiruError as exc:
+            errors = 1
+            log.error("Inbox unavailable: %s", exc)
+        if once:
+            return int(bool(errors))
+        time.sleep(interval)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="python -m yobiru_bridge")
+    parser.add_argument("--config", type=Path, default=Path("bridge.toml"))
+    parser.add_argument("command", choices=["projects", "doctor", "preview", "status", "once", "run"])
+    args = parser.parse_args(argv)
+    if sys.stdout:
+        sys.stdout.reconfigure(errors="backslashreplace")
+    if sys.stderr:
+        logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    try:
+        if args.command == "projects":
+            with AppServer(find_codex()) as app:
+                for project in app.projects():
+                    show(project=project["name"], id=project["id"], roots=project["roots"])
+            return 0
+        settings = load(args.config)
+        if args.command == "status":
+            show(state_dir=str(settings.state_dir), jobs=recent(settings.state_dir))
+            return 0
+        client = Yobiru(settings.yobiru_cli, settings.yobiru_home, settings.agent)
+        if args.command == "preview":
+            preview(settings, client)
+            return 0
+        if args.command == "doctor":
+            settings = replace(settings, codex_exe=settings.codex_exe or find_codex())
+            doctor(settings, client)
+            if not settings.allow_replies:
+                raise ValueError("Execution disabled. Set allow_replies=true to enable dispatch.")
+            return 0
+        if not settings.allow_replies:
+            raise ValueError("Execution disabled. Use preview to inspect pending requests.")
+        client.check()
+        with exclusive(settings.state_dir):
+            handler = RotatingFileHandler(settings.state_dir / "bridge.log", maxBytes=1_000_000,
+                                          backupCount=3, encoding="utf-8")
+            handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+            logging.getLogger().addHandler(handler)
+            logging.getLogger().setLevel(logging.INFO)
+            try:
+                with closing(Journal(settings.state_dir)) as journal:
+                    worker = Worker(settings, client, journal)
+                    return serve(worker, settings.poll_seconds, args.command == "once")
+            finally:
+                logging.getLogger().removeHandler(handler)
+                handler.close()
+    except KeyboardInterrupt:
+        return 130
+    except (ValueError, RuntimeError, CodexError, OSError) as exc:
+        if sys.stderr:
+            print(f"Bridge error: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

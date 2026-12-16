@@ -1,0 +1,254 @@
+import json
+from dataclasses import replace
+from pathlib import Path
+import tempfile
+import time
+import unittest
+from unittest.mock import MagicMock, Mock
+
+from yobiru_bridge.codex import CodexError
+from yobiru_bridge.config import Project, Settings, load, parse_task
+from yobiru_bridge.store import Journal, exclusive, recent
+from yobiru_bridge.worker import Worker
+from yobiru_bridge.yobiru import Request, Status, YobiruError
+
+
+MID = "abcd1234"
+
+
+class ConfigTests(unittest.TestCase):
+    def test_project_header_cannot_inject_a_path_or_match_free_text(self):
+        for header in ("YOBIRU-OFFICE-TASK:", "project: office\n", "项目：office\r\n"):
+            self.assertEqual(parse_task(header + " 正文"), ("office", "正文"))
+        for text in ("office 项目", "project: ../../etc\nrun", "please YOBIRU-OFFICE-TASK: run",
+                     "project: office other\nrun", "project: office/sub\nrun"):
+            self.assertEqual(parse_task(text), ("", ""))
+        self.assertEqual(parse_task("YOBIRU-AGENT_EVAL-TASK: ok"), ("agent_eval", "ok"))
+
+    def test_toml_validation_and_disabled_defaults(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = root / "bridge.toml"
+            text = (f"yobiru_cli = {json.dumps(str(root / 'yobiru.py'))}\n"
+                    f"[projects.office]\npath = {json.dumps(tmp)}\npeers = ['node:1234']\n")
+            config.write_text(text)
+            cfg = load(config)
+            self.assertFalse(cfg.allow_replies)
+            self.assertFalse(cfg.projects["office"].read_only_shell)
+            for bad in ("allow_replies = 'false'\n" + text, "timeout_seconds = 0\n" + text,
+                        "agent = '-a'\n" + text, text + "read_only_shell = 1\n",
+                        text.replace("node:1234", "*"), text + "unknown = true\n"):
+                with self.subTest(bad=bad), self.assertRaises(ValueError):
+                    config.write_text(bad)
+                    load(config)
+
+    def test_single_worker_lock_releases_on_exit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            with exclusive(path):
+                with self.assertRaises(RuntimeError), exclusive(path):
+                    self.fail("second instance entered")
+            with exclusive(path):
+                pass
+
+
+class WorkerTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        self.settings = Settings(root / "cli", root, "codex", {
+            "office": Project(root, frozenset({"node:1234"})),
+            "other": Project(root, frozenset({"another.example.ts.net"})),
+        }, root / "codex", True)
+        self.settings.state_dir.mkdir()
+        self.req = Request(MID, "node:1234", "demo.example.ts.net",
+                           "YOBIRU-OFFICE-TASK: 中文任务", "batch", False)
+        self.status = Status("received", time.time() + 500, False, False, self.req.peer)
+        self.client = Mock()
+        self.client.pending.return_value = [MID]
+        self.client.read.side_effect = lambda mid: self.req
+        self.client.status.side_effect = lambda mid: self.status
+        self.client.respond.side_effect = self.respond
+        self.server = MagicMock()
+        self.app = self.server.return_value.__enter__.return_value
+        self.app.project_id.return_value = "project-id"
+        self.app.start.return_value = "thread-id"
+        self.app.submit.return_value = "turn-id"
+        self.app.wait.return_value = ("completed", "私有结果")
+        self.responses = []
+        self.restart()
+
+    def restart(self):
+        if hasattr(self, "journal"):
+            self.journal.close()
+        self.journal = Journal(self.settings.state_dir)
+        self.addCleanup(self.journal.close)
+        self.worker = Worker(self.settings, self.client, self.journal, self.server)
+
+    def respond(self, mid, state, text):
+        job = self.journal.get(mid)
+        if state == "running":
+            self.assertEqual(job["turn_id"], "turn-id")
+        else:
+            self.assertEqual((job["outcome"], job["result"]), (state, text))
+        self.responses.append(state)
+        self.status = replace(self.status, state=state, started=True, final_text=text)
+
+    def test_commit_order_dedup_and_no_body_in_logs_or_status(self):
+        with self.assertLogs(level="INFO") as captured:
+            self.assertEqual(self.worker.scan(), 0)
+            self.restart()
+            self.worker.scan()
+        self.assertEqual(self.responses, ["running", "completed"])
+        self.app.submit.assert_called_once()
+        self.assertEqual(self.app.submit.call_args.args[:2], ("thread-id", "中文任务"))
+        self.app.call.assert_called_once_with("thread/name/set", {
+            "threadId": "thread-id", "name": f"Yobiru · office · {MID}",
+        }, timeout=5)
+        self.client.ack.assert_called_once_with(MID)
+        job = self.journal.get(MID)
+        self.assertEqual(job["phase"], "done")
+        self.assertIsNone(job["result"])
+        for private in ("私有结果", "中文任务"):
+            self.assertNotIn(private, str(recent(self.settings.state_dir)) + str(captured.output))
+
+    def test_skip_unauthorized_unknown_expired_running_or_terminal(self):
+        original = self.req
+        for changes in (dict(text="YOBIRU-OTHER-TASK: ok"), dict(text="project: ghost\nhello"),
+                        dict(wake="none"), dict(peer="different"), dict(text="unrouted")):
+            self.req = replace(original, **changes)
+            self.worker.process(MID)
+        self.req = original
+        original_status = self.status
+        for changes in (dict(state="running"), dict(started=True), dict(state="completed"),
+                        dict(state="timed_out"), dict(overdue=True), dict(deadline=time.time()-1),
+                        dict(peer="other")):
+            self.status = replace(original_status, **changes)
+            self.worker.process(MID)
+        self.status = original_status
+        self.worker.settings = replace(self.settings, allow_replies=False)
+        self.worker.process(MID)
+        self.server.assert_not_called()
+        self.assertIsNone(self.journal.get(MID))
+        self.client.respond.assert_not_called()
+        self.client.ack.assert_not_called()
+
+    def test_attachment_blocked_before_model(self):
+        self.req = replace(self.req, attachments=True)
+        self.worker.process(MID)
+        self.server.assert_not_called()
+        self.assertEqual(self.responses, ["blocked"])
+        self.client.ack.assert_called_once()
+
+    def test_preflight_failure_and_deadline_recheck(self):
+        self.client.status.side_effect = [self.status, replace(self.status, overdue=True)]
+        self.worker.process(MID)
+        self.app.submit.assert_not_called()
+        self.client.respond.assert_not_called()
+        self.client.status.side_effect = lambda mid: self.status
+        self.app.project_id.side_effect = CodexError()
+        self.worker.process(MID)
+        self.assertEqual(self.responses, ["blocked"])
+        self.app.submit.assert_not_called()
+
+    def test_uncertain_submit_never_retried(self):
+        self.app.submit.side_effect = TimeoutError()
+        self.worker.process(MID)
+        self.restart()
+        self.worker.process(MID)
+        self.assertEqual(self.journal.get(MID)["phase"], "uncertain")
+        self.app.submit.assert_called_once()
+        self.client.respond.assert_not_called()
+        self.client.ack.assert_not_called()
+
+    def test_crash_after_submit_recovers_exact_turn(self):
+        self.app.wait.side_effect = KeyboardInterrupt()
+        with self.assertRaises(KeyboardInterrupt):
+            self.worker.process(MID)
+        self.restart()
+        self.app.recover.side_effect = [None, ("completed", "recovered")]
+        self.worker.process(MID)
+        self.client.ack.assert_not_called()
+        self.worker.process(MID)
+        self.app.recover.assert_called_with("thread-id", "turn-id")
+        self.app.submit.assert_called_once()
+        self.assertEqual(self.responses, ["running", "completed"])
+        self.client.ack.assert_called_once()
+
+    def test_failed_progress_still_tracks_original(self):
+        def respond(mid, state, text):
+            if state == "running":
+                raise YobiruError("progress unavailable")
+            self.respond(mid, state, text)
+
+        self.client.respond.side_effect = respond
+        self.worker.process(MID)
+        self.assertEqual(self.responses, ["completed"])
+        self.client.ack.assert_called_once()
+
+    def test_retry_final_only_then_retry_ack_only(self):
+        def respond(mid, state, text):
+            if state == "completed":
+                raise YobiruError("offline")
+            self.respond(mid, state, text)
+
+        self.client.respond.side_effect = respond
+        with self.assertRaises(YobiruError):
+            self.worker.process(MID)
+        self.assertEqual(self.journal.get(MID)["phase"], "ready")
+        self.client.ack.assert_not_called()
+        self.restart()
+        self.client.respond.side_effect = self.respond
+        self.client.ack.side_effect = [YobiruError("ack unavailable"), None]
+        with self.assertRaises(YobiruError):
+            self.worker.process(MID)
+        self.assertEqual(self.journal.get(MID)["phase"], "reported")
+        self.restart()
+        self.worker.process(MID)
+        self.assertEqual(self.responses, ["running", "completed"])
+        self.assertEqual(self.client.ack.call_count, 2)
+        self.app.submit.assert_called_once()
+
+    def test_final_stored_but_cli_response_lost(self):
+        def respond(mid, state, text):
+            self.respond(mid, state, text)
+            if state == "completed":
+                raise YobiruError("transport timeout")
+
+        self.client.respond.side_effect = respond
+        with self.assertRaises(YobiruError):
+            self.worker.process(MID)
+        self.restart()
+        self.worker.process(MID)
+        self.assertEqual(self.responses, ["running", "completed"])
+        self.client.ack.assert_called_once()
+
+    def test_unrelated_final_result_with_same_state_is_not_acknowledged(self):
+        def conflict(mid, state, text):
+            self.respond(mid, state, text)
+            self.status = replace(self.status, final_text="different result")
+
+        self.client.respond.side_effect = conflict
+        self.worker.process(MID)
+        self.restart()
+        self.worker.process(MID)
+        self.assertEqual(self.journal.get(MID)["result"], "私有结果")
+        self.client.ack.assert_not_called()
+        self.app.submit.assert_called_once()
+
+    def test_different_payload_cannot_collect_saved_answer(self):
+        self.app.wait.side_effect = KeyboardInterrupt()
+        with self.assertRaises(KeyboardInterrupt):
+            self.worker.process(MID)
+        self.req = replace(self.req, text="project: office\nreplacement")
+        self.worker.process(MID)
+        self.app.recover.assert_not_called()
+        self.assertEqual(self.responses, ["running"])
+        self.client.ack.assert_not_called()
+
+    def test_bad_record_does_not_block_other_requests(self):
+        self.client.pending.return_value = ["badbadbad", MID]
+        self.client.read.side_effect = [YobiruError("invalid"), self.req, self.req, self.req]
+        self.assertEqual(self.worker.scan(), 1)
+        self.assertEqual(self.responses, ["running", "completed"])
