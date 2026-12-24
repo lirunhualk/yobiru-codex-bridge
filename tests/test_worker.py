@@ -1,3 +1,4 @@
+import hashlib
 import json
 from dataclasses import replace
 from pathlib import Path
@@ -9,8 +10,8 @@ from unittest.mock import MagicMock, Mock
 from yobiru_bridge.codex import CodexError
 from yobiru_bridge.config import NO_PROJECT, Project, Settings, load, parse_task
 from yobiru_bridge.store import Journal, exclusive, recent
-from yobiru_bridge.worker import Worker, decision
-from yobiru_bridge.yobiru import Request, Status, YobiruError
+from yobiru_bridge.worker import Worker, decision, fingerprint
+from yobiru_bridge.yobiru import Attachment, Request, Status, YobiruError
 
 
 MID = "abcd1234"
@@ -67,7 +68,7 @@ class WorkerTests(unittest.TestCase):
         }, root / "codex", True)
         self.settings.state_dir.mkdir()
         self.req = Request(MID, "node:1234", "demo.example.ts.net",
-                           "YOBIRU-OFFICE-TASK: 中文任务", "batch", False)
+                           "YOBIRU-OFFICE-TASK: 中文任务", "batch")
         self.status = Status("received", time.time() + 500, False, False, self.req.peer)
         self.client = Mock()
         self.client.pending.return_value = [MID]
@@ -118,7 +119,7 @@ class WorkerTests(unittest.TestCase):
             self.assertNotIn(private, str(recent(self.settings.state_dir)) + str(captured.output))
 
     def test_skip_unauthorized_unknown_expired_running_or_terminal(self):
-        original = self.req
+        original = replace(self.req, attachments=(Attachment("unknown", 1, "0" * 64),))
         for changes in (dict(text="YOBIRU-OTHER-TASK: ok"), dict(text="project: ghost\nhello"),
                         dict(wake="none"), dict(peer="different"), dict(text="项目：../bad\nrun")):
             self.req = replace(original, **changes)
@@ -134,6 +135,7 @@ class WorkerTests(unittest.TestCase):
         self.worker.settings = replace(self.settings, allow_replies=False)
         self.worker.process(MID)
         self.server.assert_not_called()
+        self.client.fetch.assert_not_called()
         self.assertIsNone(self.journal.get(MID))
         self.client.respond.assert_not_called()
         self.client.ack.assert_not_called()
@@ -194,12 +196,60 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(self.responses, ["blocked"])
         self.client.ack.assert_called_once()
 
-    def test_attachment_blocked_before_model(self):
-        self.req = replace(self.req, attachments=True)
+    def test_attachments_verified_once_and_no_shell_or_sensitive_logs(self):
+        paths = []
+        items = []
+        for name, data in (("说明.md", "私有内容".encode()), ("票据.pdf", b"binary"),
+                           ("large.txt", b"x" * 65536), ("other.txt", b"\xff")):
+            path = self.settings.yobiru_home / name
+            path.write_bytes(data)
+            paths.append(path)
+            items.append(Attachment(name, len(data), hashlib.sha256(data).hexdigest()))
+        self.req = replace(self.req, text="检查文件", attachments=tuple(items))
+        self.client.fetch.return_value = tuple(paths)
+        self.assertEqual(decision(self.settings, self.req, self.status), "dispatch")
+        with self.assertLogs(level="INFO") as captured:
+            self.worker.process(MID)
+            self.restart()
+            self.worker.process(MID)
+        self.client.fetch.assert_called_once_with(self.req)
+        self.app.start.assert_called_once_with(self.settings.no_project_dir, None, False)
+        self.app.submit.assert_called_once()
+        submitted = self.app.submit.call_args.args[1]
+        self.assertTrue(submitted.startswith("检查文件\n"))
+        files = json.loads(submitted.splitlines()[-1])
+        self.assertEqual([f["path"] for f in files], list(map(str, paths)))
+        self.assertEqual(files[0]["text"], "私有内容")
+        self.assertTrue(all("text" not in f for f in files[1:]))
+        for private in ("私有内容", "说明.md", "票据.pdf"):
+            self.assertNotIn(private, str(captured.output) + str(recent(self.settings.state_dir)))
+        self.assertEqual(self.responses, ["running", "completed"])
+        self.client.ack.assert_called_once()
+
+    def test_attachment_failure_blocked_before_model(self):
+        self.req = replace(self.req, attachments=(Attachment("private", 1, "0" * 64),))
+        self.client.fetch.side_effect = YobiruError("private")
         self.worker.process(MID)
         self.server.assert_not_called()
         self.assertEqual(self.responses, ["blocked"])
+        self.assertNotIn("private", self.status.final_text)
         self.client.ack.assert_called_once()
+
+    def test_changed_attachment_prevents_submission_and_reuse(self):
+        old = hashlib.sha256(json.dumps([self.req.peer, self.req.text, False]).encode()).hexdigest()
+        self.assertEqual(fingerprint(self.req), old)
+        path = self.settings.yobiru_home / "a.pdf"
+        item = Attachment(path.name, 1, "a" * 64)
+        self.req = replace(self.req, attachments=(item,))
+        changed = replace(self.req, attachments=(item._replace(sha256="b" * 64),))
+        self.client.fetch.return_value = (path,)
+        self.client.read.side_effect = [self.req, changed, changed]
+        self.worker.process(MID)
+        self.restart()
+        self.worker.process(MID)
+        self.app.submit.assert_not_called()
+        self.client.respond.assert_not_called()
+        self.client.fetch.assert_called_once()
 
     def test_preflight_failure_and_deadline_recheck(self):
         self.client.status.side_effect = [self.status, replace(self.status, overdue=True)]

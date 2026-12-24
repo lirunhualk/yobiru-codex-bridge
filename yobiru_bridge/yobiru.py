@@ -1,6 +1,7 @@
 """Local Yobiru 0.7.43 adapter. The receiver remains the sole transport owner."""
 
 import json
+import os
 import re
 import runpy
 import subprocess
@@ -8,6 +9,8 @@ import sys
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
+from typing import NamedTuple
+from urllib.parse import urlparse
 
 
 FINAL_STATES = frozenset({"completed", "failed", "blocked", "rejected"})
@@ -18,6 +21,12 @@ class YobiruError(RuntimeError):
     """Safe to log. Never include CLI output, message bodies or command lines."""
 
 
+class Attachment(NamedTuple):
+    name: str
+    size: int
+    sha256: str
+
+
 @dataclass(frozen=True)
 class Request:
     message_id: str
@@ -25,7 +34,7 @@ class Request:
     dns_name: str
     text: str = field(repr=False)
     wake: str
-    attachments: bool
+    attachments: tuple[Attachment, ...] = field(default=(), repr=False)
 
 
 @dataclass(frozen=True)
@@ -157,12 +166,46 @@ class Yobiru:
                 or not self._policy["access_decision"](cfg, peer)[0]
             ):
                 return None
-            return Request(
-                mid, peer["node"], peer.get("dns_name", ""), env.get("text", ""), wake,
-                bool(env.get("fetch") or env["request"].get("uploads")),
-            )
+            # Match tailmsg cmd_fetch's local names. Never pass URLs or upload tokens to Codex.
+            items = env.get("fetch") or env["request"].get("uploads", [])
+            attachments = tuple(Attachment(
+                self._policy["safe_name"](item.get("name") or Path(urlparse(item["url"]).path).name),
+                item["size"], item["sha256"],
+            ) for item in items)
+            return Request(mid, peer["node"], peer.get("dns_name", ""), env.get("text", ""),
+                           wake, attachments)
         except (KeyError, TypeError, AttributeError, ValueError):
             return None
+
+    def fetch(self, request: Request) -> tuple[Path, ...]:
+        """Verify pull uploads or fetch push files, only for the claimed request."""
+        mid = request.message_id
+        _require_id(mid)
+        if self.read(mid) != request:
+            raise YobiruError("Yobiru request changed before fetch")
+        folder = self.home / "inbox" / mid / "files"
+        paths = tuple(folder / item.name for item in request.attachments)
+        try:
+            # Reject collisions (including push download scratch files) and redirected paths
+            # before the CLI can write to them. Only manifest entries are handed to the worker.
+            targets = set()
+            for path in paths:
+                reserved = os.path.isreserved(path.name) if hasattr(os.path, "isreserved") else path.is_reserved()
+                if reserved or path.parent != folder or path.name.endswith((".", " ")):
+                    raise YobiruError("Invalid attachment name")
+                for target in (path, path.with_name(path.name + ".part")):
+                    if target in targets or target.is_symlink() or target.resolve() != target:
+                        raise YobiruError("Unsafe or duplicate attachment path")
+                    targets.add(target)
+            self._run("fetch", "--", mid)
+            for path, item in zip(paths, request.attachments):
+                if (path.resolve(strict=True) != path or not path.is_file()
+                        or path.stat().st_size != item.size
+                        or self._policy["sha256_file"](path) != item.sha256):
+                    raise YobiruError("Attachment verification failed")
+            return paths
+        except (OSError, ValueError, RuntimeError):
+            raise YobiruError("Cannot fetch or verify Yobiru attachments") from None
 
     def status(self, mid: str) -> Status:
         _require_id(mid)

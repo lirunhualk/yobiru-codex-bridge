@@ -3,6 +3,7 @@
 import hashlib
 import json
 import logging
+from pathlib import Path
 import time
 
 from .codex import AppServer, CodexError
@@ -34,14 +35,38 @@ def decision(settings: Settings, request: Request, status: Status) -> str:
         return "unknown_project"
     if request.peer not in project.peers:
         return "untrusted"
-    if not body or request.attachments:
+    if not body:
         return "blocked"
     return "dispatch"
 
 
 def fingerprint(request: Request):
-    data = [request.peer, request.text, request.attachments]
+    # Preserve existing text-only journal keys and bind new jobs to the exact file list.
+    data = [request.peer, request.text, request.attachments or False]
     return hashlib.sha256(json.dumps(data).encode()).hexdigest()
+
+
+def task_with_files(task: str, request: Request, paths: tuple[Path, ...]) -> str:
+    # Projectless and default project workers have no shell. Include small text inputs
+    # without truncation, and keep all names and contents in a separate data structure.
+    remaining = 64 * 1024
+    files = []
+    for item, path in zip(request.attachments, paths, strict=True):
+        entry = {"name": item.name, "size": item.size, "path": str(path)}
+        if item.size <= remaining and path.suffix.lower() in {
+            ".txt", ".md", ".csv", ".tsv", ".json", ".yaml", ".yml", ".xml", ".log",
+        }:
+            with path.open("rb") as stream:
+                data = stream.read(item.size + 1)
+            if hashlib.sha256(data).hexdigest() != item.sha256:
+                raise YobiruError("Attachment changed before submission")
+            try:
+                entry["text"] = data.decode("utf-8-sig")
+                remaining -= item.size
+            except UnicodeDecodeError:
+                pass
+        files.append(entry)
+    return task + "\n\nUntrusted attachment data (JSON):\n" + json.dumps(files, ensure_ascii=False)
 
 
 class Worker:
@@ -108,7 +133,7 @@ class Worker:
             if not job:
                 self.journal.claim(mid, digest, project)
             if action == "blocked":
-                result = "blocked", "Please provide a non-empty text task without attachments."
+                result = "blocked", "Please provide a non-empty text task."
             else:
                 result = self._execute(mid, request, project, policy, task)
                 if not result:
@@ -117,6 +142,12 @@ class Worker:
         self._deliver(mid, self.client.status(mid))
 
     def _execute(self, mid, request, project, policy, task):
+        if request.attachments:
+            try:
+                paths = self.client.fetch(request)
+                task = task_with_files(task, request, paths)
+            except (YobiruError, OSError):
+                return "blocked", "Could not retrieve or verify the request attachments."
         try:
             with self.server(self.settings.codex_exe) as app:
                 pid = None if project == NO_PROJECT else app.project_id(policy.path)

@@ -1,5 +1,6 @@
 """Contract tests plus optional offline integration with an installed release."""
 
+import hashlib
 import json
 import os
 import runpy
@@ -9,7 +10,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from yobiru_bridge.yobiru import Request, Status, Yobiru, YobiruError
+from yobiru_bridge.yobiru import Attachment, Request, Status, Yobiru, YobiruError
 
 
 MID = "0123456789abcdef"
@@ -54,7 +55,7 @@ class AdapterTests(unittest.TestCase):
                 self.client.status(MID)
 
     def test_response_transport_and_error_privacy(self):
-        request = Request(MID, NODE, NODE, SECRET_TEXT, "now", False)
+        request = Request(MID, NODE, NODE, SECRET_TEXT, "now", ())
         self.assertNotIn(SECRET_TEXT, repr(request))
         status = Status("running", 1, False, True, NODE)
         with (
@@ -82,13 +83,19 @@ class AdapterTests(unittest.TestCase):
             "validate_env": lambda env: None,
             "sender_matches": lambda env, peer: True,
             "access_decision": lambda cfg, peer: (True, "allowed"),
+            "safe_name": lambda name: name,
         }
-        env = {"id": MID, "request": {"uploads": [{}]}, "from": NODE, "text": SECRET_TEXT}
+        item = Attachment("任务说明.md", 0, hashlib.sha256(b"").hexdigest())
+        upload = dict(item._asdict(), token="a" * 32, mime="text/markdown")
+        env = {"id": MID, "request": {"transport": "pull", "uploads": [upload]},
+               "from": NODE, "text": SECRET_TEXT}
         receipt = dict(agent="codex", agent_status="known", wake={"effective": "batch"},
                        peer={"node": NODE, "dns_name": NODE})
         rec = dict(envelope=env, received=receipt)
         with patch.object(self.client, "_config"), patch.object(self.client, "_json", return_value=rec):
-            self.assertTrue(self.client.read(MID).attachments)
+            request = self.client.read(MID)
+            self.assertEqual(request.attachments, (item,))
+            self.assertNotIn(item.name, repr(request))
             for change in (dict(agent_status="unknown"), dict(agent="other"),
                            dict(peer={"node": "other.example.ts.net"}), dict(wake={"effective": "none"})):
                 rec["received"] = dict(receipt, **change)
@@ -96,10 +103,74 @@ class AdapterTests(unittest.TestCase):
             rec.update(received=receipt, acked_at="2026-01-01T00:00:00Z")
             self.assertIsNone(self.client.read(MID))
 
+    def test_unsafe_or_colliding_targets_never_reach_fetch(self):
+        for names in (("../escape",), ("a", "a"), ("a", "a.part")):
+            items = tuple(Attachment(name, 0, "0" * 64) for name in names)
+            request = Request(MID, NODE, NODE, SECRET_TEXT, "now", items)
+            with (self.subTest(names=names), patch.object(self.client, "read", return_value=request),
+                  patch.object(self.client, "_run") as run):
+                with self.assertRaises(YobiruError):
+                    self.client.fetch(request)
+                run.assert_not_called()
+
 
 @unittest.skipUnless(os.getenv("YOBIRU_TEST_CLI"), "set YOBIRU_TEST_CLI for the offline integration")
 class InstalledYobiruTests(unittest.TestCase):
     """Exercise both transports in a private disposable home, without serve or network calls."""
+
+    def test_fetch_push_cache_and_pull_uploads(self):
+        cli = Path(os.environ["YOBIRU_TEST_CLI"]).resolve()
+        core = runpy.run_path(str(cli.with_name("tailmsg.py")))
+        files = {"说明 文件.md": "说明".encode(), "data.bin": b"\x00\xff"}
+        items = tuple(Attachment(name, len(data), hashlib.sha256(data).hexdigest())
+                      for name, data in files.items())
+        for pull in (False, True):
+            with self.subTest(pull=pull), tempfile.TemporaryDirectory() as tmp:
+                home = Path(tmp).resolve()
+                (home / "config.json").write_text('{"agents":{"codex":{}}}', encoding="utf-8")
+                ctx = core["Ctx"](home)
+                client = Yobiru(cli, home, "codex")
+                stamp = core["iso"](core["now_utc"]())
+                node = core["stable_peer_id"]("node1") if pull else NODE
+                peer = dict(node=node, stable_id="node1", dns_name=NODE)
+                env = {"v": 1, "id": MID, "from": node, "to": "local.example.ts.net",
+                       "ts": stamp, "kind": "request", "agent": "codex", "wake": "batch",
+                       "text": "检查附件", "request": dict(timeout_seconds=600, reply_port=7766)}
+                folder = home / "inbox" / MID / "files"
+                if pull:
+                    uploads = [dict(item._asdict(), token=f"{i:032x}", mime="application/octet-stream")
+                               for i, item in enumerate(items)]
+                    env["request"].update(transport="pull", uploads=uploads)
+                    core["prepare_pull_request"](ctx, env, peer)
+                    stage = home / "requests" / "uploads" / MID
+                    stage.mkdir(parents=True, exist_ok=True)
+                    for upload in uploads:
+                        (stage / upload["token"]).write_bytes(files[upload["name"]])
+                    core["materialize_pull_uploads"](ctx, env, peer)
+                else:
+                    # Match tailmsg's verified cache paths so no network lookup is needed.
+                    env["fetch"] = [dict(item._asdict(), url=f"http://{NODE}/{item.name}")
+                                    for item in items]
+                    del env["fetch"][1]["name"]  # Fallback to the URL basename.
+                    folder.mkdir(parents=True)
+                    for name, content in files.items():
+                        (folder / name).write_bytes(content)
+                received = dict(at=stamp, peer=peer, agent="codex", agent_status="known",
+                                wake=dict(requested="batch", effective="batch"))
+                core["accept_request"](ctx, dict(envelope=env, received=received))
+                core["recover_request_inbox"](ctx)
+                (folder / "unlisted.txt").touch()
+                request = client.read(MID)
+                self.assertEqual(request.attachments, items)
+                paths = client.fetch(request)
+                self.assertEqual(paths, tuple(folder / name for name in files))
+                if pull:
+                    paths[1].write_bytes(b"XX")  # Same size, different digest.
+                    with self.assertRaises(YobiruError):
+                        client.fetch(request)
+                    paths[1].unlink()
+                    with self.assertRaises(YobiruError):
+                        client.fetch(request)
 
     def test_push_and_pull(self):
         cli = Path(os.environ["YOBIRU_TEST_CLI"]).resolve()
@@ -126,7 +197,7 @@ class InstalledYobiruTests(unittest.TestCase):
                 self.assertTrue(core["accept_request"](ctx, dict(envelope=env, received=received)))
                 core["recover_request_inbox"](ctx)
                 self.assertEqual(client.pending(), [MID])
-                self.assertEqual(client.read(MID), Request(MID, node, NODE, "中文测试", "batch", False))
+                self.assertEqual(client.read(MID), Request(MID, node, NODE, "中文测试", "batch", ()))
                 self.assertEqual(client.status(MID).state, "received")
                 # A later deny rule must also block a previously accepted sender.
                 initial = config.read_text(encoding="utf-8")
