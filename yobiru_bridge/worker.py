@@ -47,7 +47,7 @@ def fingerprint(request: Request):
 
 
 def task_with_files(task: str, request: Request, paths: tuple[Path, ...]) -> str:
-    # Projectless and default project workers have no shell. Include small text inputs
+    # Workers have no shell by default. Include small text inputs
     # without truncation, and keep all names and contents in a separate data structure.
     remaining = 64 * 1024
     files = []
@@ -151,7 +151,8 @@ class Worker:
         try:
             with self.server(self.settings.codex_exe) as app:
                 pid = None if project == NO_PROJECT else app.project_id(policy.path)
-                tid = app.start(policy.path, pid, policy.read_only_shell)
+                tid = app.start(policy.path, pid, policy.read_only_shell,
+                                full_access=request.peer in policy.full_access_peers)
                 # Startup can be slow. Check the actual ledger and current inbox again.
                 if self.client.read(mid) != request:
                     return None

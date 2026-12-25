@@ -21,6 +21,11 @@ class Project:
     path: Path
     peers: frozenset[str]
     read_only_shell: bool = False
+    full_access_peers: frozenset[str] = frozenset()
+
+
+def _all_peers(projects: dict[str, Project]) -> frozenset[str]:
+    return frozenset(peer for project in projects.values() for peer in project.peers)
 
 
 @dataclass(frozen=True)
@@ -33,6 +38,7 @@ class Settings:
     allow_replies: bool = False
     poll_seconds: int = 15
     timeout_seconds: int = 600
+    no_project_full_access_peers: frozenset[str] = frozenset()
 
     @property
     def state_dir(self):
@@ -44,9 +50,9 @@ class Settings:
 
     def policy(self, name: str) -> Project | None:
         if name == NO_PROJECT:
-            # Reuse verified devices, never the shell permission of any project.
-            peers = frozenset(peer for project in self.projects.values() for peer in project.peers)
-            return Project(self.no_project_dir, peers)
+            # Reuse verified identities, never their project permissions.
+            return Project(self.no_project_dir, _all_peers(self.projects),
+                           full_access_peers=self.no_project_full_access_peers)
         return self.projects.get(name)
 
 
@@ -76,6 +82,15 @@ def _flag(table, key):
     return value
 
 
+def _full_access_peers(table, key, trusted: frozenset[str]) -> frozenset[str]:
+    values = table.get(key, [])
+    if not isinstance(values, list) or not all(
+        isinstance(peer, str) and peer in trusted for peer in values
+    ):
+        raise ValueError(f"{key} must be a list of already authorized peers for this route")
+    return frozenset(values)
+
+
 def load(path: Path) -> Settings:
     with path.open("rb") as stream:
         raw = tomllib.load(stream)
@@ -86,7 +101,7 @@ def load(path: Path) -> Settings:
         raise ValueError("Configure at least one project")
     for name, row in raw["projects"].items():
         if (not re.fullmatch(NAME, name) or not isinstance(row, dict)
-                or set(row) - {"path", "peers", "read_only_shell"}):
+                or set(row) - {"path", "peers", "read_only_shell", "full_access_peers"}):
             raise ValueError("Invalid project name or setting")
         peers = row.get("peers")
         if not isinstance(peers, list) or not peers or not all(
@@ -97,7 +112,9 @@ def load(path: Path) -> Settings:
         root = _path(row.get("path"))
         if not root.is_dir():
             raise ValueError(f"Missing directory for project {name}")
-        projects[name] = Project(root, frozenset(peers), _flag(row, "read_only_shell"))
+        trusted = frozenset(peers)
+        projects[name] = Project(root, trusted, _flag(row, "read_only_shell"),
+                                 _full_access_peers(row, "full_access_peers", trusted))
     agent = raw.get("agent", "codex")
     if not isinstance(agent, str) or not re.fullmatch(NAME, agent):
         raise ValueError("Invalid Yobiru agent")
@@ -113,4 +130,5 @@ def load(path: Path) -> Settings:
     return Settings(
         _path(raw.get("yobiru_cli")), _path(raw.get("yobiru_home", "~/.tailmsg")),
         agent, projects, exe, _flag(raw, "allow_replies"), poll, timeout,
+        _full_access_peers(raw, "no_project_full_access_peers", _all_peers(projects)),
     )

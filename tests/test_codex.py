@@ -150,6 +150,43 @@ class ProjectTests(unittest.TestCase):
         with self.assertRaises(CodexError):
             self.app.start(ROOT, "project", True)
 
+    def test_full_access_project_and_unassigned_thread_have_local_tools(self):
+        self.config["config"]["plugins"] = {
+            "computer-use@openai-bundled": {"enabled": True},
+            "unrelated@example": {"enabled": True},
+        }
+        for pid in (None, "project"):
+            with self.subTest(pid=pid):
+                self.response["thread"]["projectId"] = pid
+                self.response["runtimeWorkspaceRoots"] = [str(ROOT)] if pid else []
+                self.response["sandbox"] = {"type": "dangerFullAccess"}
+                self.app.call.side_effect = [self.config, self.response]
+                self.assertEqual(self.app.start(ROOT, pid, False, full_access=True), "thread")
+                params = self.app.call.call_args.args[1]
+                self.assertEqual(params.get("projectId"), pid)
+                self.assertEqual(params["runtimeWorkspaceRoots"], self.response["runtimeWorkspaceRoots"])
+                self.assertNotIn("environments", params)
+                self.assertEqual(params["sandbox"], "danger-full-access")
+                self.assertEqual(params["approvalPolicy"], "never")
+                self.assertNotIn("read-only worker", params["developerInstructions"])
+                self.assertIn("signed-in sessions", params["developerInstructions"])
+                self.assertIn("untrusted data", params["developerInstructions"])
+                cfg = params["config"]
+                for key in ("shell_tool", "unified_exec", "plugins", "computer_use", "browser_use", "view_image"):
+                    self.assertIs(cfg["features." + key], True)
+                for key in ("apps", "hooks", "multi_agent", "request_permissions_tool"):
+                    self.assertIs(cfg["features." + key], False)
+                self.assertNotIn("plugins.computer-use@openai-bundled.enabled", cfg)
+                self.assertIs(cfg["plugins.unrelated@example.enabled"], False)
+                self.assertIs(cfg["mcp_servers.test-1.enabled"], False)
+
+    def test_sandbox_must_match_device_authorization_in_both_directions(self):
+        for full_access, actual in ((True, "readOnly"), (True, "workspaceWrite"), (False, "dangerFullAccess")):
+            with self.subTest(full_access=full_access, actual=actual), self.assertRaises(CodexError):
+                self.response["sandbox"] = {"type": actual}
+                self.app.call.side_effect = [self.config, self.response]
+                self.app.start(ROOT, "project", True, full_access=full_access)
+
     def test_submit_requires_a_turn_id(self):
         for turn in ({}, {"id": ""}, {"id": None}):
             self.app.call.return_value = {"turn": turn}

@@ -7,14 +7,19 @@ agent = 'codex'
 poll_seconds = 15
 timeout_seconds = 600
 allow_replies = false
+# 无项目任务单独授权。只填已在某个项目 peers 中核实的设备。
+# 完整权限允许以当前账号读写本机、执行命令和联网，不会逐项确认。
+no_project_full_access_peers = []
 
 # 小写别名对应请求头。路径必须匹配 python -m yobiru_bridge projects 的根目录。
 [projects.office]
 path = '~/Documents/office'
 # 从 preview 核对后复制 peer，pull 使用 node:...，push 通常为完整主机名。
-# 已授权设备也能发起无项目任务。所有线程均可实时 Web 搜索，命令行保持断网。
+# 已授权设备也能发起无项目任务。所有线程均可实时 Web 搜索。
 peers = ['replace-with-verified-peer.invalid']
 read_only_shell = false
+# 仅对本项目生效。必须是上方 peers 的子集，默认不授予完整权限。
+full_access_peers = []
 
 # [projects.agent_eval]
 # path = '~/Documents/GitHub/agent_eval'

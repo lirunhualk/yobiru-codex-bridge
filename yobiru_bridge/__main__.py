@@ -34,12 +34,15 @@ def doctor(settings, client):
             account = app.call("account/read", {"refreshToken": False})
         if not account.get("account"):
             raise CodexError("Sign into the local Codex App first")
-        app.start(settings.no_project_dir, None, False, ephemeral=True)
-        show(project=NO_PROJECT, project_id=None, read_only_shell=False, check="ok")
-        for name, project in settings.projects.items():
-            pid = app.project_id(project.path)
-            app.start(project.path, pid, project.read_only_shell, ephemeral=True)
-            show(project=name, project_id=pid, read_only_shell=project.read_only_shell, check="ok")
+        for name in (NO_PROJECT, *settings.projects):
+            project = settings.policy(name)
+            pid = None if name == NO_PROJECT else app.project_id(project.path)
+            modes = {peer in project.full_access_peers for peer in project.peers}
+            for full_access in sorted(modes):
+                app.start(project.path, pid, project.read_only_shell,
+                          full_access=full_access, ephemeral=True)
+                show(project=name, project_id=pid, full_access=full_access,
+                     read_only_shell=project.read_only_shell and not full_access, check="ok")
     show(agent=settings.agent, state_dir=str(settings.state_dir),
          allow_replies=settings.allow_replies, codex_exe=str(settings.codex_exe))
 
@@ -51,8 +54,11 @@ def preview(settings, client):
             show(id=mid, action="unverified")
             continue
         status = client.status(mid)
+        name, _ = parse_task(req.text)
+        policy = settings.policy(name)
         show(id=mid, peer=req.peer, dns_name=req.dns_name, wake=req.wake,
-             project=parse_task(req.text)[0], state=status.state,
+             project=name, state=status.state,
+             full_access=bool(policy and req.peer == status.peer and req.peer in policy.full_access_peers),
              action=decision(settings, req, status))
 
 

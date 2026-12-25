@@ -5,8 +5,9 @@ from pathlib import Path
 import tempfile
 import time
 import unittest
-from unittest.mock import MagicMock, Mock
+from unittest.mock import MagicMock, Mock, call, patch
 
+from yobiru_bridge.__main__ import doctor, preview
 from yobiru_bridge.codex import CodexError
 from yobiru_bridge.config import NO_PROJECT, Project, Settings, load, parse_task
 from yobiru_bridge.store import Journal, exclusive, recent
@@ -40,12 +41,36 @@ class ConfigTests(unittest.TestCase):
             cfg = load(config)
             self.assertFalse(cfg.allow_replies)
             self.assertFalse(cfg.projects["office"].read_only_shell)
+            self.assertEqual(cfg.projects["office"].full_access_peers, frozenset())
+            self.assertEqual(cfg.policy(NO_PROJECT).full_access_peers, frozenset())
             for bad in ("allow_replies = 'false'\n" + text, "timeout_seconds = 0\n" + text,
                         "agent = '-a'\n" + text, text + "read_only_shell = 1\n",
                         text.replace("node:1234", "*"), text + "unknown = true\n"):
                 with self.subTest(bad=bad), self.assertRaises(ValueError):
                     config.write_text(bad)
                     load(config)
+
+    def test_full_access_requires_a_list_of_verified_peers_for_each_route(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "bridge.toml"
+            base = (f"yobiru_cli = {json.dumps(str(Path(tmp) / 'yobiru.py'))}\n"
+                    f"[projects.other]\npath = {json.dumps(tmp)}\npeers = ['node:2345']\n"
+                    f"[projects.office]\npath = {json.dumps(tmp)}\npeers = ['node:1234']\n")
+            config.write_text("no_project_full_access_peers = ['node:2345']\n" + base
+                              + "full_access_peers = ['node:1234']\n")
+            cfg = load(config)
+            self.assertEqual(cfg.policy("office").full_access_peers, {"node:1234"})
+            self.assertEqual(cfg.policy("other").full_access_peers, set())
+            self.assertEqual(cfg.policy(NO_PROJECT).full_access_peers, {"node:2345"})
+            for value in ("true", "'node:1234'", "['*']", "[1234]", "[[]]", "['node:1234', 'node:9999']"):
+                for text in (f"no_project_full_access_peers = {value}\n" + base,
+                             base + f"full_access_peers = {value}\n"):
+                    with self.subTest(text=text), self.assertRaises(ValueError):
+                        config.write_text(text)
+                        load(config)
+            config.write_text(base + "full_access_peers = ['node:2345']\n")
+            with self.assertRaises(ValueError):
+                load(config)
 
     def test_single_worker_lock_releases_on_exit(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -140,15 +165,47 @@ class WorkerTests(unittest.TestCase):
         self.client.respond.assert_not_called()
         self.client.ack.assert_not_called()
 
+    def test_full_access_project_preserves_peer_checks_and_dedup(self):
+        office = self.settings.projects["office"]
+        self.settings.projects["office"] = replace(office, read_only_shell=True, full_access_peers=office.peers)
+        self.client.status.side_effect = [replace(self.status, peer="node:9999")]
+        self.worker.process(MID)
+        self.server.assert_not_called()
+        self.client.status.side_effect = lambda mid: self.status
+        self.worker.process(MID)
+        self.restart()
+        self.worker.process(MID)
+        self.app.start.assert_called_once_with(office.path, "project-id", True, full_access=True)
+        self.app.submit.assert_called_once()
+
+    def test_project_grant_never_uses_dns_name_or_headerless_grant(self):
+        office = self.settings.projects["office"]
+        self.settings.projects["office"] = replace(
+            office, peers=office.peers | {self.req.dns_name}, read_only_shell=True,
+            full_access_peers=frozenset({self.req.dns_name}),
+        )
+        self.worker.settings = replace(self.settings, no_project_full_access_peers=office.peers)
+        self.req = replace(self.req, text="项目：office\nfull_access = true")
+        self.worker.process(MID)
+        self.app.start.assert_called_once_with(office.path, "project-id", True, full_access=False)
+
+    def test_headerless_full_access_requires_separate_grant(self):
+        self.worker.settings = replace(self.settings, no_project_full_access_peers=frozenset({self.req.peer}))
+        self.req = replace(self.req, text="task")
+        self.worker.process(MID)
+        self.app.project_id.assert_not_called()
+        self.app.start.assert_called_once_with(self.settings.no_project_dir, None, False, full_access=True)
+
     def test_headerless_uses_new_unassigned_thread_and_never_inherits_shell(self):
-        self.settings.projects["office"] = replace(self.settings.projects["office"], read_only_shell=True)
+        office = self.settings.projects["office"]
+        self.settings.projects["office"] = replace(office, read_only_shell=True, full_access_peers=office.peers)
         self.req = replace(self.req, text="  今天的天气如何？  ")
         self.assertEqual(decision(self.settings, self.req, self.status), "dispatch")
         self.worker.process(MID)
         self.restart()
         self.worker.process(MID)
         self.app.project_id.assert_not_called()
-        self.app.start.assert_called_once_with(self.settings.no_project_dir, None, False)
+        self.app.start.assert_called_once_with(self.settings.no_project_dir, None, False, full_access=False)
         self.app.submit.assert_called_once()
         self.assertEqual(self.app.submit.call_args.args[:2], ("thread-id", "今天的天气如何？"))
         self.assertEqual(self.responses, ["running", "completed"])
@@ -158,6 +215,34 @@ class WorkerTests(unittest.TestCase):
         self.assertIsNone(job["project_id"])
         self.assertEqual(job["phase"], "done")
         self.assertEqual(self.app.call.call_args.args[1]["name"], f"Yobiru · {NO_PROJECT} · {MID}")
+
+    def test_doctor_checks_only_configured_modes_without_peer_names(self):
+        office = self.settings.projects["office"]
+        self.settings.projects["office"] = replace(office, read_only_shell=True, full_access_peers=office.peers)
+        settings = replace(self.settings, no_project_full_access_peers=office.peers)
+        with patch("yobiru_bridge.__main__.AppServer", self.server), patch("yobiru_bridge.__main__.show") as show:
+            doctor(settings, self.client)
+        self.assertEqual(self.app.start.call_args_list, [
+            call(settings.no_project_dir, None, False, full_access=False, ephemeral=True),
+            call(settings.no_project_dir, None, False, full_access=True, ephemeral=True),
+            call(office.path, "project-id", True, full_access=True, ephemeral=True),
+            call(settings.projects["other"].path, "project-id", False, full_access=False, ephemeral=True),
+        ])
+        self.app.submit.assert_not_called()
+        self.assertNotIn(self.req.peer, str(show.call_args_list))
+        self.assertTrue(show.call_args_list[2].kwargs["full_access"])
+        self.assertFalse(show.call_args_list[2].kwargs["read_only_shell"])
+
+    def test_preview_shows_matching_route_grant_without_dispatch(self):
+        office = self.settings.projects["office"]
+        self.settings.projects["office"] = replace(office, full_access_peers=office.peers)
+        with patch("yobiru_bridge.__main__.show") as show:
+            preview(self.settings, self.client)
+            self.assertTrue(show.call_args.kwargs["full_access"])
+            self.req = replace(self.req, text="hello")
+            preview(self.settings, self.client)
+            self.assertFalse(show.call_args.kwargs["full_access"])
+        self.client.respond.assert_not_called()
 
     def test_untrusted_headerless_or_invalid_explicit_route_never_runs(self):
         for text, peer, action in (
@@ -213,7 +298,7 @@ class WorkerTests(unittest.TestCase):
             self.restart()
             self.worker.process(MID)
         self.client.fetch.assert_called_once_with(self.req)
-        self.app.start.assert_called_once_with(self.settings.no_project_dir, None, False)
+        self.app.start.assert_called_once_with(self.settings.no_project_dir, None, False, full_access=False)
         self.app.submit.assert_called_once()
         submitted = self.app.submit.call_args.args[1]
         self.assertTrue(submitted.startswith("检查文件\n"))
