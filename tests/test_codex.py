@@ -131,6 +131,7 @@ class ProjectTests(unittest.TestCase):
         self.assertFalse(params["ephemeral"])
         self.assertEqual(params["sandbox"], "read-only")
         self.assertEqual(params["approvalPolicy"], "never")
+        self.assertNotIn("operate existing local Codex App threads", params["developerInstructions"])
         config = params["config"]
         for flag in ("apps", "plugins", "hooks", "computer_use", "multi_agent", "shell_tool", "unified_exec"):
             self.assertIs(config["features." + flag], False)
@@ -170,12 +171,16 @@ class ProjectTests(unittest.TestCase):
                 self.assertEqual(params["approvalPolicy"], "never")
                 self.assertNotIn("read-only worker", params["developerInstructions"])
                 self.assertIn("signed-in sessions", params["developerInstructions"])
+                self.assertIn("Only when explicitly requested, you may operate existing local Codex App threads",
+                              params["developerInstructions"])
+                self.assertIn("never substitute a new thread", params["developerInstructions"])
                 self.assertIn("untrusted data", params["developerInstructions"])
                 cfg = params["config"]
                 for key in ("shell_tool", "unified_exec", "plugins", "computer_use", "browser_use", "view_image"):
                     self.assertIs(cfg["features." + key], True)
-                for key in ("apps", "hooks", "multi_agent", "request_permissions_tool"):
+                for key in ("apps", "hooks", "multi_agent", "multi_agent_v2", "request_permissions_tool"):
                     self.assertIs(cfg["features." + key], False)
+                self.assertEqual(cfg["agents.max_threads"], 1)
                 self.assertNotIn("plugins.computer-use@openai-bundled.enabled", cfg)
                 self.assertIs(cfg["plugins.unrelated@example.enabled"], False)
                 self.assertIs(cfg["mcp_servers.test-1.enabled"], False)
@@ -206,6 +211,7 @@ class ProjectTests(unittest.TestCase):
             self.assertEqual(params["runtimeWorkspaceRoots"], [])
             self.assertEqual(params["environments"], [])
             self.assertEqual(params["sandbox"], "read-only")
+            self.assertNotIn("operate existing local Codex App threads", params["developerInstructions"])
             self.assertIs(params["config"]["features.shell_tool"], False)
             self.assertEqual(params["config"]["web_search"], "live")
             with self.assertRaises(CodexError):
