@@ -5,7 +5,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 from yobiru_bridge.codex import AppServer, CodexError, result_from_turn
 
@@ -171,9 +171,15 @@ class ProjectTests(unittest.TestCase):
                 self.assertEqual(params["approvalPolicy"], "never")
                 self.assertNotIn("read-only worker", params["developerInstructions"])
                 self.assertIn("signed-in sessions", params["developerInstructions"])
-                self.assertIn("Only when explicitly requested, you may operate existing local Codex App threads",
+                self.assertIn("Only when explicitly requested, you may send a message to an existing local Codex App thread",
                               params["developerInstructions"])
                 self.assertIn("never substitute a new thread", params["developerInstructions"])
+                self.assertIn("turn/steer", params["developerInstructions"])
+                self.assertIn("do not skip the target", params["developerInstructions"])
+                self.assertIn("skip ambiguous targets", params["developerInstructions"])
+                self.assertIn("Do not interrupt the target", params["developerInstructions"])
+                self.assertIn("If steer fails, do not", params["developerInstructions"])
+                self.assertNotIn("skip busy or", params["developerInstructions"])
                 self.assertIn("untrusted data", params["developerInstructions"])
                 cfg = params["config"]
                 for key in ("shell_tool", "unified_exec", "plugins", "computer_use", "browser_use", "view_image"):
@@ -277,3 +283,180 @@ class ResultTests(unittest.TestCase):
         for state in ("completed", "rejected", "failed", "blocked"):
             body = json.dumps({"state": state, "text": " " + "x" * 9000})
             self.assertEqual(result_from_turn({"status": "completed"}, body), (state, "x" * 8000))
+
+
+class DeliverTests(unittest.TestCase):
+    def setUp(self):
+        self.app = AppServer(CLI)
+        self.calls = []
+        self.threads = {}
+        self.listed = []
+        self.steer_result = None
+        self.steer_error = None
+        self.start_status = "inProgress"
+        self.app.call = self.call
+
+    def call(self, method, params, timeout=25):
+        self.calls.append((method, params, timeout))
+        if method == "thread/read":
+            thread = self.threads.get(params["threadId"])
+            if not thread:
+                raise CodexError("thread/read failed (-32600)")
+            return {"thread": dict(thread)}
+        if method == "thread/list":
+            return {"data": list(self.listed), "nextCursor": None}
+        if method == "thread/resume":
+            thread = self.threads[params["threadId"]]
+            return {"thread": {"id": thread["id"], "name": thread.get("name"),
+                               "status": thread.get("status")}}
+        if method == "thread/turns/list":
+            thread = self.threads[params["threadId"]]
+            return {"data": list(thread.get("turns") or []), "nextCursor": None}
+        if method == "turn/steer":
+            if self.steer_error:
+                raise self.steer_error
+            if self.steer_result is not None:
+                return self.steer_result
+            return {"turnId": params["expectedTurnId"]}
+        if method == "turn/start":
+            return {"turn": {"id": "new-turn", "status": self.start_status, "items": []}}
+        if method in ("turn/interrupt", "thread/start"):
+            raise AssertionError(method)
+        raise AssertionError(method)
+
+    def methods(self):
+        return [method for method, _, _ in self.calls]
+
+    def idle(self, thread_id="tid", name="Inbox"):
+        self.threads[thread_id] = {
+            "id": thread_id, "name": name, "status": {"type": "idle"},
+            "turns": [{"id": "old-turn", "status": "completed"}],
+        }
+
+    def busy(self, thread_id="tid", name="Inbox", turn_id="live-turn"):
+        self.threads[thread_id] = {
+            "id": thread_id, "name": name, "status": {"type": "active", "activeFlags": []},
+            "turns": [{"id": turn_id, "status": "inProgress"}],
+        }
+
+    def test_idle_target_starts_a_turn_without_steer_or_interrupt(self):
+        self.idle()
+        result = self.app.deliver("tid", "continue the idle thread")
+        self.assertEqual(result, {"state": "started", "threadId": "tid", "turnId": "new-turn"})
+        start = next(params for method, params, _ in self.calls if method == "turn/start")
+        self.assertEqual(start, {
+            "threadId": "tid", "input": [{"type": "text", "text": "continue the idle thread"}],
+        })
+        self.assertNotIn("outputSchema", start)
+        self.assertNotIn("turn/steer", self.methods())
+        self.assertNotIn("turn/interrupt", self.methods())
+        self.assertNotIn("thread/start", self.methods())
+        resume = next(params for method, params, _ in self.calls if method == "thread/resume")
+        self.assertEqual(resume, {"threadId": "tid", "excludeTurns": True})
+
+    def test_idle_unique_title_still_starts_a_turn(self):
+        self.idle(name="Exact Title")
+        self.listed = [{"id": "tid", "name": "Exact Title"}]
+        result = self.app.deliver("Exact Title", "hello")
+        self.assertEqual(result["state"], "started")
+        self.assertEqual(result["threadId"], "tid")
+        self.assertIn("turn/start", self.methods())
+        self.assertNotIn("turn/steer", self.methods())
+
+    def test_busy_target_is_steered_and_not_skipped(self):
+        self.busy()
+        result = self.app.deliver("tid", "change direction")
+        self.assertEqual(result, {"state": "steered", "threadId": "tid", "turnId": "live-turn"})
+        steer = next(params for method, params, _ in self.calls if method == "turn/steer")
+        self.assertEqual(steer, {
+            "threadId": "tid",
+            "input": [{"type": "text", "text": "change direction"}],
+            "expectedTurnId": "live-turn",
+        })
+        self.assertNotIn("turn/start", self.methods())
+        self.assertNotIn("turn/interrupt", self.methods())
+        self.assertNotIn("thread/start", self.methods())
+
+    def test_busy_unique_title_is_steered(self):
+        self.busy(name="Exact Title")
+        self.listed = [{"id": "tid", "name": "Exact Title"}]
+        result = self.app.deliver("Exact Title", "steer by title")
+        self.assertEqual(result["state"], "steered")
+        self.assertEqual(result["turnId"], "live-turn")
+        self.assertNotIn("turn/interrupt", self.methods())
+
+    def test_ambiguous_title_is_skipped_without_delivery(self):
+        self.listed = [{"id": "one", "name": "Same"}, {"id": "two", "name": "Same"}]
+        result = self.app.deliver("Same", "do not send")
+        self.assertEqual(result, {"state": "skipped", "reason": "ambiguous"})
+        for method in ("turn/start", "turn/steer", "turn/interrupt", "thread/start", "thread/resume"):
+            self.assertNotIn(method, self.methods())
+
+    def test_missing_target_is_skipped_and_no_substitute_thread_is_created(self):
+        result = self.app.deliver("missing-title", "do not send")
+        self.assertEqual(result, {"state": "skipped", "reason": "missing"})
+        self.assertNotIn("thread/start", self.methods())
+        self.assertNotIn("turn/start", self.methods())
+        self.assertNotIn("turn/steer", self.methods())
+
+    def test_unknown_thread_id_is_not_matched_by_title(self):
+        missing = "01a19a63-6626-7061-a2d7-ffff2353b672"
+        self.idle(thread_id="other", name=missing)
+        self.listed = [{"id": "other", "name": missing}]
+        result = self.app.deliver(missing, "do not send")
+        self.assertEqual(result, {"state": "skipped", "reason": "missing"})
+        self.assertNotIn("thread/list", self.methods())
+        self.assertNotIn("turn/start", self.methods())
+        self.assertNotIn("turn/steer", self.methods())
+
+    def test_delivery_does_not_interrupt_on_timeout_or_steer_failure(self):
+        self.busy()
+        self.steer_error = TimeoutError("Codex App Server timeout")
+        result = self.app.deliver("tid", "still running")
+        self.assertEqual(result["state"], "failed")
+        self.assertNotIn(result["state"], ("steered", "started", "completed"))
+        self.assertNotIn("turn/interrupt", self.methods())
+        self.assertNotIn("turn/start", self.methods())
+
+    def test_failed_steer_is_not_reported_as_delivered(self):
+        self.busy()
+        self.steer_error = CodexError("turn/steer failed (-32600)")
+        result = self.app.deliver("tid", "not accepted")
+        self.assertEqual(result["state"], "failed")
+        self.assertNotIn(result["state"], ("steered", "started", "completed"))
+        self.steer_error = None
+        self.steer_result = {"turnId": "other-turn"}
+        result = self.app.deliver("tid", "wrong turn")
+        self.assertEqual(result["state"], "failed")
+        self.assertNotIn("turn/interrupt", self.methods())
+
+    def test_completed_idle_start_is_distinct_from_started(self):
+        self.idle()
+        self.start_status = "completed"
+        result = self.app.deliver("tid", "already done")
+        self.assertEqual(result["state"], "completed")
+        self.assertNotIn("turn/steer", self.methods())
+
+
+class DeliverCliTests(unittest.TestCase):
+    def test_cli_reports_delivery_state_and_requires_target_and_message(self):
+        from yobiru_bridge.__main__ import main
+
+        app = Mock()
+        app.deliver.return_value = {"state": "steered", "threadId": "tid", "turnId": "live-turn"}
+        server = MagicMock()
+        server.return_value.__enter__.return_value = app
+        with patch("yobiru_bridge.__main__.AppServer", server), patch(
+            "yobiru_bridge.__main__.find_codex", return_value=CLI
+        ), patch("yobiru_bridge.__main__.show") as show:
+            self.assertEqual(main(["deliver", "--target", "tid", "--message", "hello"]), 0)
+        app.deliver.assert_called_once_with("tid", "hello")
+        show.assert_called_once_with(state="steered", threadId="tid", turnId="live-turn")
+        app.deliver.return_value = {"state": "failed", "threadId": "tid", "reason": "undelivered"}
+        with patch("yobiru_bridge.__main__.AppServer", server), patch(
+            "yobiru_bridge.__main__.find_codex", return_value=CLI
+        ), patch("yobiru_bridge.__main__.show"):
+            self.assertEqual(main(["deliver", "--target", "tid", "--message", "hello"]), 1)
+        with patch("sys.stderr"):
+            self.assertEqual(main(["deliver", "--target", "tid"]), 1)
+
