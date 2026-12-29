@@ -83,6 +83,12 @@ Bridge 把清单中的文件名、大小和本机路径传给 Codex。小型 UTF
 
 完整权限下，请求可以明确要求通过本机 Codex App 或 CLI 向已有线程发送消息。请提供线程 ID 或唯一的完整标题。无法唯一匹配的目标会跳过，不另建替代线程。目标空闲时按原方式在该线程启动回合；目标正有回合在执行时，用 `turn/steer` 把消息追加进当前回合，可能改变正在执行的任务方向。发送过程不中断目标线程。确认启动或 steer 被接受后再报告已送达；steer 失败不得报告为已送达。也可用 `python -m yobiru_bridge deliver --target <线程ID或唯一完整标题> --message <正文>` 按同样规则投递。跟踪请求的 `running` 回执仅表示 Bridge 自己的处理回合已启动，目标线程的执行情况以最终回复为准。
 
+向已有 Codex 线程发送消息时，按下面顺序操作。先用 Bridge 投递命令：`python -m yobiru_bridge deliver --target <线程ID> --message <正文>`。目标空闲时，deliver 在该同一线程启动回合。目标忙碌且 deliver 可以 steer 时，用 `turn/steer` 追加。不要中断目标线程，不要另建替代线程。
+
+若 deliver 返回失败且原因为未送达，先核对其底层错误。2026-12-29 向桌面线程 `01a19a63-6626-7061-a2d7-ffff2353b672` 投递时，返回 `{"state": "failed", "threadId": "01a19a63-6626-7061-a2d7-ffff2353b672", "reason": "undelivered"}`。底层错误是 `thread/resume` 失败：`thread 01a19a63-6626-7061-a2d7-ffff2353b672 already has an active writer`。当时桌面 Codex 应用持有该线程，且该线程仍在运行。
+
+遇到这种 `already has an active writer` 失败时，用本机 Codex CLI 把同一条消息排入同一个已有线程：`codex queue --thread <线程ID> --message <正文>`。不要传入 `--resume`。不要中断。不要新开线程。queue 成功只表示消息已入队，不等于已送达。只有该消息出现在该线程中之后，才算已送达。若消息仍留在队列中，报告为 queued，不要报告为已送达。第一条排队消息仍在等待时，不要再排入第二份相同消息。
+
 变更前用 `preview` 核对待处理请求的 `action` 和 `full_access`，用 `doctor` 检查实际权限，空闲时重启登录任务。尚未启动的有效请求会按新配置处理。已结束的请求不会重跑。撤销权限时从相应列表移除设备，再执行相同检查和重启操作。
 
 ## 运行和管理
