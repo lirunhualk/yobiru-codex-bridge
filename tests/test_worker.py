@@ -43,7 +43,13 @@ class ConfigTests(unittest.TestCase):
             self.assertFalse(cfg.projects["office"].read_only_shell)
             self.assertEqual(cfg.projects["office"].full_access_peers, frozenset())
             self.assertEqual(cfg.policy(NO_PROJECT).full_access_peers, frozenset())
+            self.assertEqual(cfg.timeout_seconds, 86400)
+            config.write_text("timeout_seconds = 86400\n" + text)
+            self.assertEqual(load(config).timeout_seconds, 86400)
+            config.write_text("timeout_seconds = 600\n" + text)
+            self.assertEqual(load(config).timeout_seconds, 600)
             for bad in ("allow_replies = 'false'\n" + text, "timeout_seconds = 0\n" + text,
+                        "timeout_seconds = 86401\n" + text,
                         "agent = '-a'\n" + text, text + "read_only_shell = 1\n",
                         text.replace("node:1234", "*"), text + "unknown = true\n"):
                 with self.subTest(bad=bad), self.assertRaises(ValueError):
@@ -335,6 +341,18 @@ class WorkerTests(unittest.TestCase):
         self.app.submit.assert_not_called()
         self.client.respond.assert_not_called()
         self.client.fetch.assert_called_once()
+
+    def test_request_deadline_still_caps_wait_below_timeout_seconds(self):
+        self.worker.settings = replace(self.settings, timeout_seconds=86400)
+        deadline = time.time() + 90
+        self.status = replace(self.status, deadline=deadline)
+        before = time.time()
+        self.worker.process(MID)
+        waited = self.app.wait.call_args.args[2]
+        remaining = deadline - 3 - before
+        self.assertLess(waited, 86400)
+        self.assertGreater(waited, remaining - 2)
+        self.assertLessEqual(waited, remaining + 1)
 
     def test_preflight_failure_and_deadline_recheck(self):
         self.client.status.side_effect = [self.status, replace(self.status, overdue=True)]
