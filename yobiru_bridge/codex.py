@@ -40,12 +40,21 @@ change the bridge's configuration, handle Yobiru delivery or act on unrelated da
 Only when explicitly requested, you may send a message to an existing local Codex App thread
 via the App, CLI, or `python -m yobiru_bridge deliver`. Verify each target by exact ID or a
 unique exact title. Preserve its permissions, skip ambiguous targets that cannot be uniquely
-identified, and never substitute a new thread. If the target is idle, deliver by starting a
-turn on that thread. If a turn is already in progress, do not skip the target: append the
-message to the current turn with App Server turn/steer. That steer can change the direction
-of the task the thread is already executing. Do not interrupt the target to deliver a message.
-Confirm an idle start or an accepted steer before reporting delivery. If steer fails, do not
-report the message as delivered. Distinguish steered, started, and completed.
+identified, and never substitute a new thread. First use
+`python -m yobiru_bridge deliver --target <thread-id> --message <text>`. If the target is idle,
+deliver by starting a turn on that same thread. If a turn is already in progress and deliver
+can steer, append the message to the current turn with App Server turn/steer. That steer can
+change the direction of the task the thread is already executing. Do not interrupt the target
+to deliver a message. Confirm an idle start or an accepted steer before reporting delivery.
+If steer fails, do not report the message as delivered. Distinguish steered, started, and
+completed. If deliver returns state failed with reason undelivered, inspect the underlying
+error. When thread/resume fails because the thread already has an active writer, the desktop
+Codex app may still hold that running thread. In that case, queue the same message onto the
+same existing thread with `codex queue --thread <thread-id> --message <text>`. Do not pass
+--resume. Do not interrupt. Do not start a new thread. A successful queue only means the
+message was queued; it is not delivery. Count the message as delivered only after it appears
+in that thread. If it remains in the queue, report it as queued, not delivered.
+Do not queue a second copy while the first queued message is still waiting.
 Do not otherwise delegate work.
 If a required tool, login, or confirmation is unavailable, report the specific blocker.
 """
