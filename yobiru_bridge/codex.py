@@ -10,6 +10,10 @@ import subprocess
 import threading
 import time
 
+THREAD_ID = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 RESULT_SCHEMA = {
     "type": "object",
@@ -31,9 +35,15 @@ Use local commands, files, network and available desktop or browser tools as nee
 You may use existing signed-in sessions. Respect the task's scope, including any read-only directions.
 Only make changes explicitly requested in the task. Do not bypass access controls, extract credentials,
 change the bridge's configuration, handle Yobiru delivery or act on unrelated data.
-Only when explicitly requested, you may operate existing local Codex App threads via the App or CLI.
-Verify each target by exact ID or a unique exact title. Preserve its permissions, skip busy or
-ambiguous targets, and never substitute a new thread. Confirm each start before reporting it.
+Only when explicitly requested, you may send a message to an existing local Codex App thread
+via the App, CLI, or `python -m yobiru_bridge deliver`. Verify each target by exact ID or a
+unique exact title. Preserve its permissions, skip ambiguous targets that cannot be uniquely
+identified, and never substitute a new thread. If the target is idle, deliver by starting a
+turn on that thread. If a turn is already in progress, do not skip the target: append the
+message to the current turn with App Server turn/steer. That steer can change the direction
+of the task the thread is already executing. Do not interrupt the target to deliver a message.
+Confirm an idle start or an accepted steer before reporting delivery. If steer fails, do not
+report the message as delivered. Distinguish steered, started, and completed.
 Do not otherwise delegate work.
 If a required tool, login, or confirmation is unavailable, report the specific blocker.
 """
@@ -280,6 +290,140 @@ class AppServer:
             "outputSchema": RESULT_SCHEMA,
         }, timeout=min(timeout, 25))
         return required_id(response["turn"])
+
+    def threads(self):
+        cursor = None
+        while True:
+            page = self.call("thread/list", {
+                "limit": 100, "cursor": cursor,
+                # Default list sources omit App Server threads created outside the TUI.
+                "sourceKinds": ["cli", "vscode", "exec", "appServer", "unknown"],
+            })
+            yield from page["data"]
+            cursor = page.get("nextCursor")
+            if not cursor:
+                break
+
+    def read_thread(self, thread_id: str) -> dict | None:
+        try:
+            thread = self.call("thread/read", {"threadId": thread_id, "includeTurns": True})["thread"]
+        except (CodexError, TimeoutError, KeyError, TypeError):
+            return None
+        if not isinstance(thread, dict) or thread.get("id") != thread_id:
+            return None
+        return thread
+
+    def resolve_target(self, target: str) -> tuple[dict | None, str | None]:
+        target = target.strip() if isinstance(target, str) else ""
+        if not target:
+            return None, "missing"
+        thread = self.read_thread(target)
+        if thread:
+            return thread, None
+        if THREAD_ID.fullmatch(target):
+            return None, "missing"
+        matches = []
+        seen = set()
+        for item in self.threads():
+            if not isinstance(item, dict) or item.get("name") != target:
+                continue
+            thread_id = item.get("id")
+            if not isinstance(thread_id, str) or not thread_id.strip() or thread_id in seen:
+                continue
+            seen.add(thread_id)
+            matches.append(thread_id)
+        if len(matches) > 1:
+            return None, "ambiguous"
+        if len(matches) == 1:
+            thread = self.read_thread(matches[0])
+            if thread:
+                return thread, None
+        return None, "missing"
+
+    def active_turn_id(self, thread: dict) -> str | None:
+        found = None
+        for turn in thread.get("turns") or []:
+            if isinstance(turn, dict) and turn.get("status") == "inProgress":
+                turn_id = turn.get("id")
+                if isinstance(turn_id, str) and turn_id.strip():
+                    found = turn_id
+        return found
+
+    def thread_is_busy(self, thread: dict) -> bool:
+        status = thread.get("status") if isinstance(thread.get("status"), dict) else {}
+        return bool(self.active_turn_id(thread) or status.get("type") == "active")
+
+    def in_progress_turn(self, thread_id: str) -> str | None:
+        try:
+            page = self.call("thread/turns/list", {
+                "threadId": thread_id, "limit": 20, "sortDirection": "desc",
+                "itemsView": "notLoaded",
+            })
+            for turn in page.get("data") or []:
+                if isinstance(turn, dict) and turn.get("status") == "inProgress":
+                    turn_id = turn.get("id")
+                    if isinstance(turn_id, str) and turn_id.strip():
+                        return turn_id
+        except (CodexError, TimeoutError, KeyError, TypeError):
+            thread = self.read_thread(thread_id)
+            if thread:
+                return self.active_turn_id(thread)
+        return None
+
+    def steer(self, thread_id: str, turn_id: str, text: str, timeout: float) -> str:
+        response = self.call("turn/steer", {
+            "threadId": thread_id, "input": [{"type": "text", "text": text}],
+            "expectedTurnId": turn_id,
+        }, timeout=min(timeout, 25))
+        accepted = response.get("turnId") if isinstance(response, dict) else None
+        if accepted != turn_id:
+            raise CodexError("Steer was not accepted")
+        return turn_id
+
+    def start_existing_turn(self, thread_id: str, text: str, timeout: float) -> tuple[str, str]:
+        # Existing threads keep their own permissions. Do not reuse submit(): that path
+        # forces the bridge result schema and is paired with wait()/turn/interrupt.
+        response = self.call("turn/start", {
+            "threadId": thread_id, "input": [{"type": "text", "text": text}],
+        }, timeout=min(timeout, 25))
+        turn = response["turn"]
+        turn_id = required_id(turn)
+        state = "completed" if turn.get("status") == "completed" else "started"
+        return state, turn_id
+
+    def deliver(self, target: str, text: str, timeout: float = 25) -> dict:
+        if not isinstance(text, str) or not text.strip():
+            return {"state": "failed", "reason": "empty"}
+        try:
+            thread, problem = self.resolve_target(target)
+        except (CodexError, TimeoutError, KeyError, TypeError):
+            return {"state": "failed", "reason": "undelivered"}
+        if problem:
+            return {"state": "skipped", "reason": problem}
+        try:
+            thread_id = required_id(thread)
+        except CodexError:
+            return {"state": "skipped", "reason": "missing"}
+        try:
+            resumed = self.call("thread/resume", {
+                "threadId": thread_id, "excludeTurns": True,
+            }, timeout=min(timeout, 25))
+            loaded = resumed.get("thread") if isinstance(resumed, dict) else None
+            if not isinstance(loaded, dict) or loaded.get("id") != thread_id:
+                return {"state": "failed", "threadId": thread_id, "reason": "mismatch"}
+            current = self.read_thread(thread_id) or loaded
+            if current.get("id") != thread_id:
+                return {"state": "failed", "threadId": thread_id, "reason": "mismatch"}
+            if self.thread_is_busy(current):
+                turn_id = self.active_turn_id(current) or self.in_progress_turn(thread_id)
+                if not turn_id:
+                    return {"state": "failed", "threadId": thread_id, "reason": "busy"}
+                accepted = self.steer(thread_id, turn_id, text, timeout)
+                return {"state": "steered", "threadId": thread_id, "turnId": accepted}
+            state, turn_id = self.start_existing_turn(thread_id, text, timeout)
+            return {"state": state, "threadId": thread_id, "turnId": turn_id}
+        except (CodexError, TimeoutError, KeyError, TypeError):
+            return {"state": "failed", "threadId": thread_id, "reason": "undelivered"}
 
     def wait(self, thread_id: str, turn_id: str, timeout: float):
         key = thread_id, turn_id

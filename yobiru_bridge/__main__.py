@@ -79,7 +79,11 @@ def serve(worker, interval, once):
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="python -m yobiru_bridge")
     parser.add_argument("--config", type=Path, default=Path("bridge.toml"))
-    parser.add_argument("command", choices=["projects", "doctor", "preview", "status", "once", "run"])
+    parser.add_argument("command", choices=[
+        "projects", "doctor", "preview", "status", "once", "run", "deliver",
+    ])
+    parser.add_argument("--target", help="Exact thread ID or unique exact title for deliver")
+    parser.add_argument("--message", help="Message text for deliver")
     args = parser.parse_args(argv)
     if sys.stdout:
         sys.stdout.reconfigure(errors="backslashreplace")
@@ -91,6 +95,18 @@ def main(argv=None):
                 for project in app.projects():
                     show(project=project["name"], id=project["id"], roots=project["roots"])
             return 0
+        if args.command == "deliver":
+            if not args.target or not args.message:
+                raise ValueError("deliver requires --target and --message")
+            exe = None
+            if args.config.is_file():
+                exe = load(args.config).codex_exe
+            with AppServer(exe or find_codex()) as app:
+                result = app.deliver(args.target, args.message)
+            show(**result)
+            if result["state"] in ("steered", "started", "completed"):
+                return 0
+            return 2 if result["state"] == "skipped" else 1
         settings = load(args.config)
         if args.command == "status":
             show(state_dir=str(settings.state_dir), jobs=recent(settings.state_dir))
