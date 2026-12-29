@@ -13,6 +13,8 @@ import time
 THREAD_ID = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
 )
+RPC_TIMEOUT = 25
+DELIVER_TIMEOUT = 120
 
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 RESULT_SCHEMA = {
@@ -201,7 +203,7 @@ class AppServer:
                 self.answers[params["threadId"], params["turnId"]] = item["text"]
         return data
 
-    def call(self, method: str, params: dict, timeout=25):
+    def call(self, method: str, params: dict, timeout=RPC_TIMEOUT):
         self.seq += 1
         self._write({"id": self.seq, "method": method, "params": params})
         end = time.monotonic() + timeout
@@ -291,40 +293,42 @@ class AppServer:
         }, timeout=min(timeout, 25))
         return required_id(response["turn"])
 
-    def threads(self):
+    def threads(self, timeout: float = RPC_TIMEOUT):
         cursor = None
         while True:
             page = self.call("thread/list", {
                 "limit": 100, "cursor": cursor,
                 # Default list sources omit App Server threads created outside the TUI.
                 "sourceKinds": ["cli", "vscode", "exec", "appServer", "unknown"],
-            })
+            }, timeout=timeout)
             yield from page["data"]
             cursor = page.get("nextCursor")
             if not cursor:
                 break
 
-    def read_thread(self, thread_id: str) -> dict | None:
+    def read_thread(self, thread_id: str, timeout: float = RPC_TIMEOUT) -> dict | None:
         try:
-            thread = self.call("thread/read", {"threadId": thread_id, "includeTurns": True})["thread"]
-        except (CodexError, TimeoutError, KeyError, TypeError):
+            thread = self.call(
+                "thread/read", {"threadId": thread_id, "includeTurns": True}, timeout=timeout,
+            )["thread"]
+        except (CodexError, KeyError, TypeError):
             return None
         if not isinstance(thread, dict) or thread.get("id") != thread_id:
             return None
         return thread
 
-    def resolve_target(self, target: str) -> tuple[dict | None, str | None]:
+    def resolve_target(self, target: str, timeout: float = DELIVER_TIMEOUT) -> tuple[dict | None, str | None]:
         target = target.strip() if isinstance(target, str) else ""
         if not target:
             return None, "missing"
-        thread = self.read_thread(target)
+        thread = self.read_thread(target, timeout=timeout)
         if thread:
             return thread, None
         if THREAD_ID.fullmatch(target):
             return None, "missing"
         matches = []
         seen = set()
-        for item in self.threads():
+        for item in self.threads(timeout=timeout):
             if not isinstance(item, dict) or item.get("name") != target:
                 continue
             thread_id = item.get("id")
@@ -335,7 +339,7 @@ class AppServer:
         if len(matches) > 1:
             return None, "ambiguous"
         if len(matches) == 1:
-            thread = self.read_thread(matches[0])
+            thread = self.read_thread(matches[0], timeout=timeout)
             if thread:
                 return thread, None
         return None, "missing"
@@ -353,19 +357,23 @@ class AppServer:
         status = thread.get("status") if isinstance(thread.get("status"), dict) else {}
         return bool(self.active_turn_id(thread) or status.get("type") == "active")
 
-    def in_progress_turn(self, thread_id: str) -> str | None:
+    def in_progress_turn(self, thread_id: str, timeout: float = DELIVER_TIMEOUT) -> str | None:
         try:
             page = self.call("thread/turns/list", {
                 "threadId": thread_id, "limit": 20, "sortDirection": "desc",
                 "itemsView": "notLoaded",
-            })
+            }, timeout=timeout)
             for turn in page.get("data") or []:
                 if isinstance(turn, dict) and turn.get("status") == "inProgress":
                     turn_id = turn.get("id")
                     if isinstance(turn_id, str) and turn_id.strip():
                         return turn_id
-        except (CodexError, TimeoutError, KeyError, TypeError):
-            thread = self.read_thread(thread_id)
+        except TimeoutError:
+            thread = self.read_thread(thread_id, timeout=timeout)
+            if thread:
+                return self.active_turn_id(thread)
+        except (CodexError, KeyError, TypeError):
+            thread = self.read_thread(thread_id, timeout=timeout)
             if thread:
                 return self.active_turn_id(thread)
         return None
@@ -374,7 +382,7 @@ class AppServer:
         response = self.call("turn/steer", {
             "threadId": thread_id, "input": [{"type": "text", "text": text}],
             "expectedTurnId": turn_id,
-        }, timeout=min(timeout, 25))
+        }, timeout=min(timeout, DELIVER_TIMEOUT))
         accepted = response.get("turnId") if isinstance(response, dict) else None
         if accepted != turn_id:
             raise CodexError("Steer was not accepted")
@@ -385,17 +393,18 @@ class AppServer:
         # forces the bridge result schema and is paired with wait()/turn/interrupt.
         response = self.call("turn/start", {
             "threadId": thread_id, "input": [{"type": "text", "text": text}],
-        }, timeout=min(timeout, 25))
+        }, timeout=min(timeout, DELIVER_TIMEOUT))
         turn = response["turn"]
         turn_id = required_id(turn)
         state = "completed" if turn.get("status") == "completed" else "started"
         return state, turn_id
 
-    def deliver(self, target: str, text: str, timeout: float = 25) -> dict:
+    def deliver(self, target: str, text: str, timeout: float = DELIVER_TIMEOUT) -> dict:
         if not isinstance(text, str) or not text.strip():
             return {"state": "failed", "reason": "empty"}
+        timeout = min(timeout, DELIVER_TIMEOUT)
         try:
-            thread, problem = self.resolve_target(target)
+            thread, problem = self.resolve_target(target, timeout=timeout)
         except (CodexError, TimeoutError, KeyError, TypeError):
             return {"state": "failed", "reason": "undelivered"}
         if problem:
@@ -407,15 +416,15 @@ class AppServer:
         try:
             resumed = self.call("thread/resume", {
                 "threadId": thread_id, "excludeTurns": True,
-            }, timeout=min(timeout, 25))
+            }, timeout=timeout)
             loaded = resumed.get("thread") if isinstance(resumed, dict) else None
             if not isinstance(loaded, dict) or loaded.get("id") != thread_id:
                 return {"state": "failed", "threadId": thread_id, "reason": "mismatch"}
-            current = self.read_thread(thread_id) or loaded
+            current = self.read_thread(thread_id, timeout=timeout) or loaded
             if current.get("id") != thread_id:
                 return {"state": "failed", "threadId": thread_id, "reason": "mismatch"}
             if self.thread_is_busy(current):
-                turn_id = self.active_turn_id(current) or self.in_progress_turn(thread_id)
+                turn_id = self.active_turn_id(current) or self.in_progress_turn(thread_id, timeout=timeout)
                 if not turn_id:
                     return {"state": "failed", "threadId": thread_id, "reason": "busy"}
                 accepted = self.steer(thread_id, turn_id, text, timeout)

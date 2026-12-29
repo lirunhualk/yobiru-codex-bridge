@@ -37,7 +37,7 @@ class Settings:
     codex_exe: Path | None = None
     allow_replies: bool = False
     poll_seconds: int = 15
-    timeout_seconds: int = 600
+    timeout_seconds: int = 86400
     no_project_full_access_peers: frozenset[str] = frozenset()
 
     @property
@@ -119,7 +119,7 @@ def load(path: Path) -> Settings:
     if not isinstance(agent, str) or not re.fullmatch(NAME, agent):
         raise ValueError("Invalid Yobiru agent")
     poll = raw.get("poll_seconds", 15)
-    timeout = raw.get("timeout_seconds", 600)
+    timeout = raw.get("timeout_seconds", 86400)
     if type(poll) is not int or not 1 <= poll <= 3600:
         raise ValueError("poll_seconds must be 1..3600")
     if type(timeout) is not int or not 10 <= timeout <= 86400:

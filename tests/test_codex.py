@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, Mock, patch
 
-from yobiru_bridge.codex import AppServer, CodexError, result_from_turn
+from yobiru_bridge.codex import DELIVER_TIMEOUT, AppServer, CodexError, result_from_turn
 
 
 ROOT = Path(__file__).resolve().parent
@@ -294,11 +294,14 @@ class DeliverTests(unittest.TestCase):
         self.steer_result = None
         self.steer_error = None
         self.start_status = "inProgress"
+        self.read_error = None
         self.app.call = self.call
 
     def call(self, method, params, timeout=25):
         self.calls.append((method, params, timeout))
         if method == "thread/read":
+            if self.read_error:
+                raise self.read_error
             thread = self.threads.get(params["threadId"])
             if not thread:
                 raise CodexError("thread/read failed (-32600)")
@@ -436,6 +439,25 @@ class DeliverTests(unittest.TestCase):
         result = self.app.deliver("tid", "already done")
         self.assertEqual(result["state"], "completed")
         self.assertNotIn("turn/steer", self.methods())
+
+    def test_deliver_rpc_timeout_is_120_seconds(self):
+        self.idle()
+        self.app.deliver("tid", "continue the idle thread")
+        self.assertEqual(DELIVER_TIMEOUT, 120)
+        self.assertTrue(self.calls)
+        for method, _, timeout in self.calls:
+            self.assertEqual(timeout, 120, method)
+        self.assertIn("thread/read", self.methods())
+
+    def test_thread_read_timeout_is_not_reported_as_missing(self):
+        missing = "01a19a63-6626-7061-a2d7-ffff2353b672"
+        self.read_error = TimeoutError("Codex App Server timeout")
+        result = self.app.deliver(missing, "do not send")
+        self.assertEqual(result, {"state": "failed", "reason": "undelivered"})
+        self.assertNotEqual(result.get("reason"), "missing")
+        self.assertNotIn("turn/start", self.methods())
+        self.assertNotIn("turn/steer", self.methods())
+        self.assertNotIn("thread/start", self.methods())
 
 
 class DeliverCliTests(unittest.TestCase):

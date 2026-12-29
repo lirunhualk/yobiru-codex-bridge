@@ -5,7 +5,7 @@ agent = 'codex'
 # 默认自动查找桌面版。仅在找不到或有多个版本时指定绝对路径。
 # codex_exe = 'C:\...\app\resources\codex.exe'
 poll_seconds = 15
-timeout_seconds = 600
+timeout_seconds = 86400
 allow_replies = false
 # 无项目任务单独授权。只填已在某个项目 peers 中核实的设备。
 # 完整权限允许以当前账号读写本机、执行命令和联网，不会逐项确认。
