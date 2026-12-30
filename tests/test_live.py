@@ -15,6 +15,10 @@ from yobiru_bridge.store import recent
 
 @unittest.skipUnless(os.getenv("YOBIRU_TEST_CLI"), "set YOBIRU_TEST_CLI for live tests")
 class LiveTest(unittest.TestCase):
+    @unittest.skipUnless(os.getenv("BRIDGE_LIVE_CLOUD_ENV"), "requires a saved Cloud environment ID")
+    def test_cloud_roundtrip(self):
+        self._roundtrip(project=False, search=False, cloud=os.environ["BRIDGE_LIVE_CLOUD_ENV"])
+
     @unittest.skipUnless(os.getenv("BRIDGE_LIVE_CODEX") == "1", "live Codex test requires opt-in")
     def test_roundtrip(self):
         self._roundtrip(project=True, search=False)
@@ -25,7 +29,7 @@ class LiveTest(unittest.TestCase):
             with self.subTest(project=project):
                 self._roundtrip(project=project, search=True)
 
-    def _roundtrip(self, *, project, search):
+    def _roundtrip(self, *, project, search, cloud=None):
         cli = Path(os.environ["YOBIRU_TEST_CLI"]).resolve()
         core = runpy.run_path(str(cli.with_name("tailmsg.py")))
         root = Path(__file__).resolve().parents[1]
@@ -37,7 +41,12 @@ class LiveTest(unittest.TestCase):
             stamp = core["iso"](core["now_utc"]())
             node = core["stable_peer_id"]("bridge-test")
             task = "YOBIRU-BRIDGE-TASK: " if project else ""
-            if search:
+            if cloud:
+                task = ("云环境：demo\nCloud routing smoke test. In the cloud shell, run only "
+                        "printf BRIDGE-OK. Do not access any files or modify anything. "
+                        "If the command succeeds, return JSON with state completed and text "
+                        "exactly BRIDGE-OK. Otherwise return state blocked.")
+            elif search:
                 task += ("Use built-in Web search once to find the official OpenAI Codex App Server guide. "
                          "If found, return JSON with state completed and text exactly BRIDGE-OK.")
             else:
@@ -49,18 +58,24 @@ class LiveTest(unittest.TestCase):
                 "text": task,
                 "request": {"timeout_seconds": 300, "reply_port": 7766, "transport": "pull", "uploads": []},
             }
+            if cloud:
+                env["from_agent"] = "grok"
             received = dict(at=stamp, peer=dict(node=node, stable_id="bridge-test", dns_name="test.example.ts.net"),
                             agent="codex", agent_status="known", wake=dict(requested="batch", effective="batch"))
             core["accept_request"](ctx, dict(envelope=env, received=received))
             core["recover_request_inbox"](ctx)
             config = home / "bridge.toml"
+            cloud_config = (f"[grok_cloud.demo]\nenvironment_id = {json.dumps(cloud)}\n"
+                            f"peers = ['{node}']\n") if cloud else ""
             config.write_text(
                 f"yobiru_cli = {json.dumps(str(cli))}\nyobiru_home = {json.dumps(str(home))}\n"
-                f"allow_replies = true\n[projects.bridge]\npath = {json.dumps(str(root))}\npeers = ['{node}']\n",
+                f"allow_replies = true\n[projects.bridge]\npath = {json.dumps(str(root))}\npeers = ['{node}']\n"
+                + cloud_config,
                 encoding="utf-8",
             )
             command = [sys.executable, "-m", "yobiru_bridge", "--config", str(config)]
-            subprocess.run(command + ["doctor"], cwd=root, check=True, timeout=90)
+            if not cloud:
+                subprocess.run(command + ["doctor"], cwd=root, check=True, timeout=90)
             subprocess.run(command + ["once"], cwd=root, check=True, timeout=360)
             jobs = recent(home / "yobiru-codex-bridge")
             self.assertEqual(len(jobs), 1)
@@ -74,6 +89,11 @@ class LiveTest(unittest.TestCase):
             self.assertTrue(record["acked_at"])
             subprocess.run(command + ["once"], cwd=root, check=True, timeout=45)
             self.assertEqual(recent(home / "yobiru-codex-bridge"), jobs)
+            if cloud:
+                self.assertEqual(job["project"], "cloud:demo")
+                self.assertTrue(job["thread_id"])
+                self.assertIsNone(job["turn_id"])
+                return
             with AppServer(find_codex()) as app:
                 pid = app.project_id(root) if project else None
                 self.assertEqual(job["project_id"], pid)

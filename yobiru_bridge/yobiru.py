@@ -6,6 +6,7 @@ import re
 import runpy
 import subprocess
 import sys
+import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -35,6 +36,7 @@ class Request:
     text: str = field(repr=False)
     wake: str
     attachments: tuple[Attachment, ...] = field(default=(), repr=False)
+    from_agent: str | None = None
 
 
 @dataclass(frozen=True)
@@ -45,6 +47,7 @@ class Status:
     started: bool
     peer: str = ""
     final_text: str | None = field(default=None, repr=False)
+    from_agent: str | None = None
 
 
 def _valid_id(value: object) -> bool:
@@ -95,7 +98,7 @@ class Yobiru:
         except (OSError, ValueError, TypeError, KeyError, RuntimeError, ImportError, SyntaxError):
             raise YobiruError("Cannot load Yobiru installation or config") from None
 
-    def _run(self, *args: str, text: str | None = None) -> str:
+    def _run(self, *args: str, text: str | None = None, deadline: float | None = None) -> str:
         python = Path(sys.executable)
         if python.name.lower() == "pythonw.exe":
             python = python.with_name("python.exe")
@@ -103,6 +106,9 @@ class Yobiru:
         if text is not None:
             command.extend(["-c", _STDIN_RESPONSE])
         command.extend([str(self.core), "--home", str(self.home), *args])
+        timeout = 30 if deadline is None else min(30, deadline - time.monotonic())
+        if timeout <= 0:
+            raise YobiruError("Yobiru deadline reached")
         try:
             result = subprocess.run(
                 command,
@@ -110,16 +116,16 @@ class Yobiru:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                timeout=30,
+                timeout=timeout,
                 check=True,
             )
             return result.stdout.decode("utf-8")
         except (OSError, ValueError, subprocess.SubprocessError):
             raise YobiruError(f"Yobiru {args[0]} failed") from None
 
-    def _json(self, *args: str, text: str | None = None):
+    def _json(self, *args: str, text: str | None = None, deadline: float | None = None):
         try:
-            return json.loads(self._run(*args, text=text))
+            return json.loads(self._run(*args, text=text, deadline=deadline))
         except ValueError:
             raise YobiruError("Invalid JSON from Yobiru") from None
 
@@ -143,20 +149,21 @@ class Yobiru:
         eligible.sort(key=lambda row: row["wake"] != "now")
         return [row["id"] for row in eligible]
 
-    def read(self, mid: str) -> Request | None:
+    def read(self, mid: str, *, deadline: float | None = None) -> Request | None:
         _require_id(mid)
         cfg = self._config()
         path = self.home / "inbox" / (mid + ".json")
         # The CLI accepts prefixes. Only exact, regular inbox files are eligible.
         if path.is_symlink() or not path.is_file():
             return None
-        rec = self._json("show", "--", mid)
+        rec = self._json("show", "--", mid, deadline=deadline)
         try:
             env, received = rec["envelope"], rec["received"]
             peer, wake = received["peer"], received["wake"]["effective"]
             if (
                 rec.get("acked_at") or env["id"] != mid or "request" not in env
                 or self._policy["validate_env"](env)
+                or ("from_agent" in env and not isinstance(env["from_agent"], str))
                 or received.get("agent") != self.agent
                 or env.get("agent", self.agent) != self.agent
                 or received.get("agent_status") not in ("known", "default")
@@ -173,7 +180,7 @@ class Yobiru:
                 item["size"], item["sha256"],
             ) for item in items)
             return Request(mid, peer["node"], peer.get("dns_name", ""), env.get("text", ""),
-                           wake, attachments)
+                           wake, attachments, env.get("from_agent"))
         except (KeyError, TypeError, AttributeError, ValueError):
             return None
 
@@ -207,32 +214,38 @@ class Yobiru:
         except (OSError, ValueError, RuntimeError):
             raise YobiruError("Cannot fetch or verify Yobiru attachments") from None
 
-    def status(self, mid: str) -> Status:
+    def status(self, mid: str, *, deadline: float | None = None) -> Status:
         _require_id(mid)
-        row = self._json("request", "status", "--direction", "incoming", "--json", "--", mid)
+        row = self._json("request", "status", "--direction", "incoming", "--json", "--", mid,
+                         deadline=deadline)
         try:
-            deadline = datetime.fromisoformat(row["deadline"])
+            expires_at = datetime.fromisoformat(row["deadline"])
+            # tailmsg request_view emits null when the envelope has no sender agent.
+            from_agent = row.get("from_agent")
             if (
-                row["id"] != mid or row["direction"] != "incoming" or deadline.tzinfo is None
+                row["id"] != mid or row["direction"] != "incoming" or expires_at.tzinfo is None
                 or row["state"] not in FINAL_STATES | {"received", "running", "timed_out", "pending"}
                 or type(row["overdue"]) is not bool or type(row["start_confirmed"]) is not bool
                 or not isinstance(row["peer"], str) or not row["peer"]
+                or (from_agent is not None and not isinstance(from_agent, str))
             ):
                 raise ValueError
             final = row["response"]["text"] if row["state"] in FINAL_STATES else None
             return Status(
-                row["state"], deadline.timestamp(), row["overdue"], row["start_confirmed"], row["peer"], final
+                row["state"], expires_at.timestamp(), row["overdue"], row["start_confirmed"],
+                row["peer"], final, from_agent,
             )
         except (KeyError, ValueError, TypeError, OverflowError, OSError):
             raise YobiruError("Invalid Yobiru request status") from None
 
-    def respond(self, mid: str, state: str, text: str) -> dict:
+    def respond(self, mid: str, state: str, text: str, *, deadline: float | None = None) -> dict:
         if state not in FINAL_STATES | {"running"} or not isinstance(text, str):
             raise YobiruError("Invalid Yobiru response")
-        request = self.read(mid)
-        if not request or self.status(mid).peer != request.peer:
+        request = self.read(mid, deadline=deadline)
+        if not request or self.status(mid, deadline=deadline).peer != request.peer:
             raise YobiruError("Unverified Yobiru response target")
-        result = self._json("request", "respond", "--state", state, "--", mid, text=text)
+        result = self._json("request", "respond", "--state", state, "--", mid,
+                            text=text, deadline=deadline)
         if (
             not isinstance(result, dict) or result.get("id") != mid or result.get("state") != state
             or not _valid_id(result.get("response_id"))

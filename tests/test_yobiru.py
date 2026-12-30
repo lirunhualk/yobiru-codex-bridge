@@ -54,6 +54,19 @@ class AdapterTests(unittest.TestCase):
             with self.assertRaises(YobiruError):
                 self.client.status(MID)
 
+    def test_status_preserves_optional_sender_agent(self):
+        row = dict(id=MID, direction="incoming", state="received", peer=NODE,
+                   start_confirmed=False, overdue=False, deadline="2026-01-01T00:00:00Z")
+        with patch.object(self.client, "_json", return_value=row):
+            self.assertIsNone(self.client.status(MID).from_agent)
+            for agent in (None, "grok", "other"):
+                row["from_agent"] = agent
+                self.assertEqual(self.client.status(MID).from_agent, agent)
+            for invalid in (False, 0, ["grok"], {}):
+                row["from_agent"] = invalid
+                with self.subTest(invalid=invalid), self.assertRaises(YobiruError):
+                    self.client.status(MID)
+
     def test_response_transport_and_error_privacy(self):
         request = Request(MID, NODE, NODE, SECRET_TEXT, "now", ())
         self.assertNotIn(SECRET_TEXT, repr(request))
@@ -78,6 +91,16 @@ class AdapterTests(unittest.TestCase):
                 with self.assertRaises(YobiruError):
                     self.client.ack(MID)
 
+    def test_progress_io_uses_remaining_budget(self):
+        with patch("yobiru_bridge.yobiru.time.monotonic", return_value=10), \
+                patch("subprocess.run", side_effect=subprocess.TimeoutExpired("test", 1)) as run:
+            with self.assertRaises(YobiruError):
+                self.client.status(MID, deadline=10)
+            run.assert_not_called()
+            with self.assertRaises(YobiruError):
+                self.client.status(MID, deadline=11)
+            self.assertEqual(run.call_args.kwargs["timeout"], 1)
+
     def test_verified_receipt_and_attachments(self):
         self.client._policy = {
             "validate_env": lambda env: None,
@@ -96,6 +119,14 @@ class AdapterTests(unittest.TestCase):
             request = self.client.read(MID)
             self.assertEqual(request.attachments, (item,))
             self.assertNotIn(item.name, repr(request))
+            self.assertIsNone(request.from_agent)
+            env["from_agent"] = "grok"
+            self.assertEqual(self.client.read(MID).from_agent, "grok")
+            for invalid in (None, False, 0, ["grok"], {}):
+                env["from_agent"] = invalid
+                with self.subTest(invalid=invalid):
+                    self.assertIsNone(self.client.read(MID))
+            del env["from_agent"]
             for change in (dict(agent_status="unknown"), dict(agent="other"),
                            dict(peer={"node": "other.example.ts.net"}), dict(wake={"effective": "none"})):
                 rec["received"] = dict(receipt, **change)
@@ -191,14 +222,17 @@ class InstalledYobiruTests(unittest.TestCase):
                     request.update(transport="pull", uploads=[])
                 env = {"v": 1, "id": MID, "from": node, "to": "local.example.ts.net",
                        "ts": stamp, "kind": "request", "agent": "codex", "wake": "batch",
-                       "text": "中文测试", "request": request}
+                       "from_agent": "grok", "text": "中文测试", "request": request}
                 received = dict(at=stamp, peer=peer, agent="codex", agent_status="known",
                                 wake=dict(requested="batch", effective="batch"))
                 self.assertTrue(core["accept_request"](ctx, dict(envelope=env, received=received)))
                 core["recover_request_inbox"](ctx)
                 self.assertEqual(client.pending(), [MID])
-                self.assertEqual(client.read(MID), Request(MID, node, NODE, "中文测试", "batch", ()))
-                self.assertEqual(client.status(MID).state, "received")
+                self.assertEqual(client.read(MID), Request(MID, node, NODE, "中文测试", "batch",
+                                                           from_agent="grok"))
+                status = client.status(MID)
+                self.assertEqual(status.state, "received")
+                self.assertEqual(status.from_agent, "grok")
                 # A later deny rule must also block a previously accepted sender.
                 initial = config.read_text(encoding="utf-8")
                 config.write_text(json.dumps({"agents": {"codex": {}}, "deny": [NODE]}), encoding="utf-8")

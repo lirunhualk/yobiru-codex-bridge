@@ -25,3 +25,9 @@ full_access_peers = []
 # path = '~/Documents/GitHub/agent_eval'
 # peers = ['other-computer.example.ts.net']
 # read_only_shell = false
+
+# 可选。每个别名单独授权，仅用于 Grok 的纯文本云端请求。
+# 填入已保存的 Codex Cloud 环境 ID 和已核实、列入项目 peers 的设备。
+# [grok_cloud.demo]
+# environment_id = 'replace-with-saved-environment-id'
+# peers = ['replace-with-verified-peer.invalid']

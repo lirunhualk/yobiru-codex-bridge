@@ -10,8 +10,9 @@ from pathlib import Path
 import sys
 import time
 
+from .cloud import check_cloud_cli
 from .codex import AppServer, CodexError, find_codex
-from .config import NO_PROJECT, load, parse_task
+from .config import NO_PROJECT, Project, load, parse_task
 from .store import Journal, exclusive, recent
 from .worker import Worker, decision
 from .yobiru import Yobiru, YobiruError
@@ -24,14 +25,17 @@ def show(**values):
 
 def doctor(settings, client):
     client.check()
+    if settings.grok_cloud:
+        check_cloud_cli(settings.codex_exe or find_codex())
+        show(grok_cloud=sorted(settings.grok_cloud), check="cli_options_ok")
     with AppServer(settings.codex_exe) as app:
         try:
-            account = app.call("account/read", {"refreshToken": False})
+            account = app.call("account/read", {})
         except (TimeoutError, CodexError):
             # Workspace routing can still be starting after initialize.
             logging.warning("Codex login check unavailable, retrying once")
             time.sleep(1)
-            account = app.call("account/read", {"refreshToken": False})
+            account = app.call("account/read", {})
         if not account.get("account"):
             raise CodexError("Sign into the local Codex App first")
         for name in (NO_PROJECT, *settings.projects):
@@ -58,7 +62,8 @@ def preview(settings, client):
         policy = settings.policy(name)
         show(id=mid, peer=req.peer, dns_name=req.dns_name, wake=req.wake,
              project=name, state=status.state,
-             full_access=bool(policy and req.peer == status.peer and req.peer in policy.full_access_peers),
+             full_access=bool(isinstance(policy, Project) and req.peer == status.peer
+                              and req.peer in policy.full_access_peers),
              action=decision(settings, req, status))
 
 

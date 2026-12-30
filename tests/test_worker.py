@@ -9,7 +9,7 @@ from unittest.mock import MagicMock, Mock, call, patch
 
 from yobiru_bridge.__main__ import doctor, preview
 from yobiru_bridge.codex import CodexError
-from yobiru_bridge.config import NO_PROJECT, Project, Settings, load, parse_task
+from yobiru_bridge.config import CloudEnvironment, NO_PROJECT, Project, Settings, load, parse_task
 from yobiru_bridge.store import Journal, exclusive, recent
 from yobiru_bridge.worker import Worker, decision, fingerprint
 from yobiru_bridge.yobiru import Attachment, Request, Status, YobiruError
@@ -31,6 +31,27 @@ class ConfigTests(unittest.TestCase):
             self.assertEqual(parse_task(text), ("", ""))
         self.assertEqual(parse_task("YOBIRU-AGENT_EVAL-TASK: ok"), ("agent_eval", "ok"))
 
+    def test_cloud_route_requires_an_opening_directive(self):
+        for header in ("\ufeffCloud: DEMO-Tools\r\n", "云环境：demo-tools\n",
+                       "请在名为 demo-tools 的 Codex 云环境中，", "请在 demo-tools 云环境里"):
+            with self.subTest(header=header):
+                self.assertEqual(parse_task(header + "开发导出功能。"),
+                                 ("cloud:demo-tools", "开发导出功能。"))
+        self.assertEqual(parse_task("cloud: demo"), ("cloud:demo", ""))
+        for text in ("查一下 demo-tools 云环境的状态", "任务说明\ncloud: demo\n开发",
+                     "上次的要求是请在 demo-tools 云环境中开发"):
+            self.assertEqual(parse_task(text), (NO_PROJECT, text))
+
+    def test_invalid_or_conflicting_cloud_routes_never_fall_back(self):
+        for text in ("cloud: ../other\nrun", "云环境：\nrun", "cloud: --help\nrun",
+                     "cloud: demo extra\nrun", "请在名为 ../other 的 Codex 云环境中，开发",
+                     "cloud: demo\ncloud: demo\nrun", "云环境：demo\n请在 other 云环境里开发",
+                     "cloud: demo\n项目：office\nrun", "project: office\ncloud: demo\nrun",
+                     "YOBIRU-OFFICE-TASK: 云环境：demo\nrun", "请在 demo 云环境之外检查",
+                     "请在 demo 云环境外开发", "请在" + "a" * 150 + "云环境中开发"):
+            with self.subTest(text=text):
+                self.assertEqual(parse_task(text), ("", ""))
+
     def test_toml_validation_and_disabled_defaults(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -43,6 +64,8 @@ class ConfigTests(unittest.TestCase):
             self.assertFalse(cfg.projects["office"].read_only_shell)
             self.assertEqual(cfg.projects["office"].full_access_peers, frozenset())
             self.assertEqual(cfg.policy(NO_PROJECT).full_access_peers, frozenset())
+            self.assertEqual(cfg.grok_cloud, {})
+            self.assertIsNone(cfg.policy("cloud:office"))
             self.assertEqual(cfg.timeout_seconds, 86400)
             config.write_text("timeout_seconds = 86400\n" + text)
             self.assertEqual(load(config).timeout_seconds, 86400)
@@ -77,6 +100,30 @@ class ConfigTests(unittest.TestCase):
             config.write_text(base + "full_access_peers = ['node:2345']\n")
             with self.assertRaises(ValueError):
                 load(config)
+
+    def test_cloud_alias_binds_an_environment_id_and_verified_peers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "bridge.toml"
+            base = (f"yobiru_cli = {json.dumps(str(Path(tmp) / 'yobiru.py'))}\n"
+                    f"[projects.demo]\npath = {json.dumps(tmp)}\n"
+                    "peers = ['node:1234', 'node:2345']\n")
+            cloud = "[grok_cloud.demo]\nenvironment_id = 'env_ID-42'\npeers = ['node:1234']\n"
+            config.write_text(base + cloud)
+            cfg = load(config)
+            route = cfg.policy("cloud:demo")
+            self.assertEqual(route.environment_id, "env_ID-42")
+            self.assertEqual(route.peers, {"node:1234"})
+            self.assertIsNone(cfg.policy("cloud:env_ID-42"))
+            self.assertEqual(cfg.policy("demo").peers, {"node:1234", "node:2345"})
+            self.assertFalse(cfg.policy(NO_PROJECT).full_access_peers)
+            for bad in (cloud.replace(".demo", ".Demo"), cloud + "extra = true\n",
+                        cloud.replace("'env_ID-42'", "42"), cloud.replace("env_ID-42", "--help"),
+                        cloud.replace("env_ID-42", "env --other"), cloud.replace("env_ID-42", "../env"),
+                        cloud.replace("['node:1234']", "[]"), cloud.replace("['node:1234']", "'node:1234'"),
+                        cloud.replace("node:1234", "node:9999"), cloud.replace("node:1234", "*")):
+                with self.subTest(bad=bad), self.assertRaises(ValueError):
+                    config.write_text(base + bad)
+                    load(config)
 
     def test_single_worker_lock_releases_on_exit(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -122,14 +169,111 @@ class WorkerTests(unittest.TestCase):
         self.addCleanup(self.journal.close)
         self.worker = Worker(self.settings, self.client, self.journal, self.server)
 
-    def respond(self, mid, state, text):
+    def respond(self, mid, state, text, *, deadline=None):
         job = self.journal.get(mid)
         if state == "running":
-            self.assertEqual(job["turn_id"], "turn-id")
+            if job["project"] == "cloud:demo":
+                self.assertEqual(job["thread_id"], "cloud-thread")
+                self.assertIsNone(job["turn_id"])
+                self.assertTrue(0 < deadline - time.monotonic() <= 15)
+            else:
+                self.assertEqual(job["turn_id"], "turn-id")
         else:
             self.assertEqual((job["outcome"], job["result"]), (state, text))
         self.responses.append(state)
         self.status = replace(self.status, state=state, started=True, final_text=text)
+
+    def configure_cloud(self):
+        self.req = replace(self.req, from_agent="grok", text="请在名为 demo 的 Codex 云环境中，开发。")
+        self.status = replace(self.status, from_agent="grok")
+        self.settings.grok_cloud["demo"] = CloudEnvironment("saved-id", frozenset({self.req.peer}))
+
+    @patch("yobiru_bridge.worker.run_cloud")
+    def test_grok_cloud_waits_for_result_and_retries_only_delivery(self, run):
+        self.configure_cloud()
+        with patch("yobiru_bridge.__main__.show") as show:
+            preview(self.settings, self.client)
+            self.assertEqual(show.call_args.kwargs["project"], "cloud:demo")
+            self.assertFalse(show.call_args.kwargs["full_access"])
+        run.assert_not_called()
+
+        def execute(exe, env, task, timeout, started):
+            self.assertEqual((exe, env, task), (self.settings.codex_exe, "saved-id", "开发。"))
+            self.assertTrue(0 < timeout <= 497)
+            self.assertEqual(self.journal.get(MID)["phase"], "dispatching")
+            self.assertFalse(self.responses)
+            started("cloud-thread")
+            self.assertEqual(self.responses, ["running"])
+            return "completed", "云端结果"
+
+        run.side_effect = execute
+        self.client.ack.side_effect = [YobiruError("offline"), None]
+        with self.assertRaises(YobiruError):
+            self.worker.process(MID)
+        self.restart()
+        self.worker.process(MID)
+        self.worker.process(MID)
+        run.assert_called_once()
+        self.server.assert_not_called()
+        self.assertEqual(self.responses, ["running", "completed"])
+        self.assertEqual(self.journal.get(MID)["phase"], "done")
+        self.assertNotIn("云端结果", str(recent(self.settings.state_dir)))
+
+    @patch("yobiru_bridge.worker.run_cloud")
+    def test_cloud_requires_both_grok_labels_and_authorized_peer(self, run):
+        self.configure_cloud()
+        req, status = self.req, self.status
+        for sender, ledger in ((None, None), ("other", "grok"), ("grok", None), ("grok", "other")):
+            self.req = replace(req, from_agent=sender)
+            self.status = replace(status, from_agent=ledger)
+            self.assertEqual(decision(self.settings, self.req, self.status), "untrusted")
+            self.worker.process(MID)
+        self.req = replace(req, peer="another.example.ts.net", dns_name=req.peer)
+        self.status = replace(status, peer=self.req.peer)
+        self.worker.process(MID)
+        self.status = status
+        self.req = replace(req, text="cloud: unknown\nrun")
+        self.worker.process(MID)
+        self.req = req
+        self.client.status.side_effect = [status, replace(status, from_agent="other")]
+        self.worker.process(MID)
+        self.client.status.side_effect = [status, replace(status, overdue=True)]
+        self.worker.process(MID)
+        self.client.status.side_effect = lambda mid: status
+        self.client.read.side_effect = [req, replace(req, text="cloud: demo\nchanged")]
+        self.worker.process(MID)
+        self.client.respond.assert_not_called()
+        run.assert_not_called()
+        self.server.assert_not_called()
+
+    @patch("yobiru_bridge.worker.run_cloud")
+    def test_cloud_attachments_blocked_before_fetch(self, run):
+        self.configure_cloud()
+        self.req = replace(self.req, attachments=(Attachment("file", 0, "0" * 64),))
+        self.worker.process(MID)
+        self.assertEqual(self.responses, ["blocked"])
+        self.client.fetch.assert_not_called()
+        self.server.assert_not_called()
+        run.assert_not_called()
+
+    @patch("yobiru_bridge.worker.run_cloud")
+    def test_cloud_crash_after_start_never_resubmits_or_resumes_locally(self, run):
+        self.configure_cloud()
+
+        def crash(exe, env, task, timeout, started):
+            started("cloud-thread")
+            raise KeyboardInterrupt()
+
+        run.side_effect = crash
+        with self.assertRaises(KeyboardInterrupt):
+            self.worker.process(MID)
+        self.restart()
+        self.worker.process(MID)
+        self.assertEqual(self.journal.get(MID)["phase"], "uncertain")
+        self.assertEqual(self.responses, ["running"])
+        self.client.ack.assert_not_called()
+        self.server.assert_not_called()
+        run.assert_called_once()
 
     def test_commit_order_dedup_and_no_body_in_logs_or_status(self):
         with self.assertLogs(level="INFO") as captured:

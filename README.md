@@ -1,11 +1,10 @@
 # Yobiru Codex Bridge
 
-在 Windows 用户登录后常驻，定期从本机 [Yobiru](https://github.com/chekusu/yobiru) 收件箱提取带跟踪的任务。指定项目时在授权项目中创建 Codex App 新线程，未指定时创建无项目新线程。两种线程均开启内置实时 Web 搜索。每个请求只提交一次模型任务，执行进度和结果沿原请求返回。普通消息、回执、过期请求和已在执行的任务不会启动模型。
+在 Windows 用户登录后常驻，定期从本机 [Yobiru](https://github.com/chekusu/yobiru) 收件箱提取带跟踪的任务。默认在本机创建指定项目或无项目的 Codex App 线程。经单独授权的 Grok Bot 还可指定 Codex Cloud 环境开发。每个请求只提交一次模型任务，执行进度和结果沿原请求返回。普通消息、回执、过期请求和已在执行的任务不会启动模型。
 
 ```text
-Yobiru 接收端 → 本机收件箱 → Bridge → Codex App Server → 新线程（指定项目或无项目）
-                     ↑         │               │
-                     └─────────┴──── 进度和最终结果
+Yobiru 接收端 → 本机收件箱 → Bridge ┬→ Codex App Server → 本机线程
+                                  └→ Codex CLI → 指定的 Codex Cloud 环境
 ```
 
 Bridge 使用本机标准输入输出连接 [Codex App Server](https://developers.openai.com/codex/app-server/)，无需开放新端口，也无需操作桌面。每台电脑各运行一份，共用代码，各自配置项目目录和可信设备。
@@ -62,6 +61,33 @@ project: agent_eval
 
 指定项目时只检查对应项目的 `peers`。项目头格式错误、未知项目或未授权设备的请求保留待处理，不会转为无项目任务。任务正文不能为空，即使带附件也需要写明任务。
 
+### Grok Bot 指定云环境开发
+
+每个环境单独授权，默认关闭。在本机 `bridge.toml` 里为已保存的 Codex Cloud 环境添加别名，例如：
+
+```toml
+[grok_cloud.demo]
+environment_id = 'replace-with-saved-environment-id'
+peers = ['replace-with-verified-peer.invalid']
+```
+
+1. 在 Codex 中核对环境、绑定仓库和访问权限，填入该环境的 `environmentConfigId`（CLI 的 `--env` 参数）。别名遵循项目别名的命名规则。可以添加多个环境，真实 ID 仅保存在本机。
+2. 在 `peers` 中填入已通过 `preview` 核对、已列入某个项目 `peers` 的 Grok 设备身份。云端权限独立于本机完整权限。收件记录和请求账本的 `from_agent` 必须均为 `grok`。同一设备上的发送方可自行指定该标签，只授权可信设备。
+3. 运行 `python -m yobiru_bridge doctor` 检查登录和 CLI 参数支持。此检查不会提交云任务，也不能验证目标环境是否可运行。空闲时重启 Bridge。
+
+让 Grok 发送纯文本跟踪请求，第一行用 `云环境：demo` 或 `cloud: demo`，下一行写明开发要求、目标仓库和提交方式。例如：
+
+```text
+云环境：demo
+请在该环境绑定的仓库实现需求并运行测试。将代码推送至独立分支，回报分支、提交和测试结果。
+```
+
+也支持以「请在名为 demo 的 Codex 云环境中，开发……」或「请在 demo 云环境里开发……」开头。普通正文提及环境名不会触发云端执行。只写一个目标，避免与项目头混用。未配置、格式错误、身份不匹配的显式路由保留待处理，不会回退到本机。带附件的云请求会返回 `blocked`，不取件、不上传。
+
+Bridge 使用 `codex exec --cloud --env <已配置的 ID> --json --skip-git-repo-check -`，从空临时目录启动，通过标准输入传入任务。云端使用该环境的仓库、网络和账号权限，消耗 Codex 额度。无需桌面解锁或 SSH。请为长任务设置充足的 Yobiru 截止时间。
+
+收到云线程 ID 和回合启动事件后才回报 `running`。CLI 正常退出且回合完成时才采纳结构化结果。可在 `status` 查看 `cloud:demo` 和云线程 ID。CLI 不提供本机回合 ID。连接中断或超时后云端可能仍在运行，重启时无法确认的任务标记为 `uncertain`，不会重新提交或用本机线程接管。请先核对原云端会话。每个新请求独立创建云线程，已有终态的旧任务不会自动重跑。
+
 ### 请求附件
 
 有项目和无项目的跟踪请求都可携带附件。通过授权、时限与防重检查后，Bridge 调用 Yobiru 的 `fetch`。push 从发送端取件或使用缓存，pull 只校验已收到的本地文件。文件保留在 `<yobiru_home>/inbox/<请求ID>/files/`。文件缺失、路径冲突或大小、SHA-256 校验失败时返回 `blocked`，不启动模型。`preview` 不取件。
@@ -70,7 +96,7 @@ Bridge 把清单中的文件名、大小和本机路径传给 Codex。小型 UTF
 
 ### 搜索与本机权限
 
-所有 Bridge 新线程都设置 `web_search = "live"`，可用 [Codex 内置 Web 搜索](https://developers.openai.com/codex/agent-approvals-security/)查询公开信息。实时问题要求核对来源，无法核实时应返回 `blocked`。搜索词会发送到外部服务。Bridge 提示模型仅使用公开关键词，避免发送本地文件内容、内部地址和凭据。提示无法保证阻止泄露，请仅授权可信设备，并使用不含敏感资料的账号和环境。
+所有 Bridge 新建的本机线程都设置 `web_search = "live"`，可用 [Codex 内置 Web 搜索](https://developers.openai.com/codex/agent-approvals-security/)查询公开信息。实时问题要求核对来源，无法核实时应返回 `blocked`。搜索词会发送到外部服务。Bridge 提示模型仅使用公开关键词，避免发送本地文件内容、内部地址和凭据。提示无法保证阻止泄露，请仅授权可信设备，并使用不含敏感资料的账号和环境。
 
 默认使用只读沙箱并关闭命令行。按项目设 `read_only_shell = true` 可开启断网的只读命令行。**只读命令仍可能读取项目外的本机文件**。无项目任务不继承项目权限。
 
@@ -123,7 +149,7 @@ python -m yobiru_bridge status
 
 - 每个 Yobiru 数据目录只允许一个 Bridge 进程，任务串行执行。默认每轮结束后等 15 秒，`now` 优先，同级按收件时间处理。单次模型执行默认限时 86400 秒（24 小时），还受原请求截止时间约束。Yobiru 请求默认截止时间通常为 900 秒，因此实际执行仍可能早于 24 小时结束。本机 `bridge.toml` 中的 `timeout_seconds` 会覆盖代码默认值。截止前预留少量回执时间，超时尝试中断对应回合。
 - `status` 显示最近 50 条本地记录及项目、线程和回合 ID。可在桌面端查找 `Yobiru · 项目别名 · 请求ID`。登录任务的 `Status` 只反映进程状态。
-- 实际提交前保存线程 ID，拿到回合 ID 后才发 `running`。终态可为 `completed`、`blocked`、`failed` 或 `rejected`。模型结果限 8000 字符。确认 Yobiru 保存的终态和正文与本地一致后才 `ack`。pull 等待对端取回，push 由原接收端的发件队列投递。两种模式下，本地保存成功都不能证明对端已读。
+- 本机任务实际提交前保存线程 ID，拿到回合 ID 后才发 `running`。终态可为 `completed`、`blocked`、`failed` 或 `rejected`。模型结果限 8000 字符。确认 Yobiru 保存的终态和正文与本地一致后才 `ack`。pull 等待对端取回，push 由原接收端的发件队列投递。两种模式下，本地保存成功都不能证明对端已读。
 - 重启后，已知回合通过 `thread/read` 取回结果。提交结果不明时进入 `uncertain`，不再开线程或重发任务。缺少回合 ID 时需按线程 ID 人工核实。已保存结果的 `ready` 或 `reported` 任务仅重试未完成的回执或确认。结果冲突时保留记录，不自动确认。
 - 防重库和轮转日志位于 `<yobiru_home>/yobiru-codex-bridge/`。日志不写来信和模型正文。待回传结果暂存于 SQLite，确认后清除 Bridge 中的结果字段。Codex 和 Yobiru 仍各自保存历史。请保护本机数据目录，勿清库重跑。过期请求需要重新授权并使用新请求 ID。
 
@@ -134,6 +160,8 @@ python -m unittest discover -s tests -v
 ```
 
 设置 `YOBIRU_TEST_CLI` 后会增加真实 Yobiru 发行包的 push 和 pull 测试，使用临时数据目录，离线检查收件、回执和确认。
+
+额外设置 `BRIDGE_LIVE_CLOUD_ENV` 为已保存的环境 ID 后，`test_cloud_roundtrip` 会在隔离的 Yobiru 目录中发起一次真实云端测试，要求执行 `printf BRIDGE-OK`，检查回执及防重。该测试会创建云线程并消耗额度。
 
 ```powershell
 $env:YOBIRU_TEST_CLI = "$env:LOCALAPPDATA\Yobiru\0.7.43\plugins\yobiru\scripts\yobiru.py"

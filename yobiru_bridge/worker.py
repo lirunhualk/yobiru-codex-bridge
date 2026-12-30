@@ -6,8 +6,9 @@ import logging
 from pathlib import Path
 import time
 
-from .codex import AppServer, CodexError
-from .config import NO_PROJECT, Settings, parse_task
+from .cloud import run_cloud
+from .codex import AppServer, CodexError, find_codex
+from .config import CLOUD, NO_PROJECT, CloudEnvironment, Settings, parse_task
 from .store import Journal
 from .yobiru import FINAL_STATES, Request, Status, Yobiru, YobiruError
 
@@ -16,6 +17,13 @@ log = logging.getLogger(__name__)
 
 def expired(status: Status):
     return status.overdue or status.state == "timed_out" or status.deadline <= time.time()
+
+
+def authorized(policy, request: Request, status: Status) -> bool:
+    # The peer is authenticated. The sender-selected agent is only an extra restriction.
+    return (request.peer == status.peer and request.peer in policy.peers
+            and (not isinstance(policy, CloudEnvironment)
+                 or request.from_agent == status.from_agent == "grok"))
 
 
 def decision(settings: Settings, request: Request, status: Status) -> str:
@@ -33,9 +41,9 @@ def decision(settings: Settings, request: Request, status: Status) -> str:
     project = settings.policy(name)
     if not project:
         return "unknown_project"
-    if request.peer not in project.peers:
+    if not authorized(project, request, status):
         return "untrusted"
-    if not body:
+    if not body or (isinstance(project, CloudEnvironment) and request.attachments):
         return "blocked"
     return "dispatch"
 
@@ -43,6 +51,8 @@ def decision(settings: Settings, request: Request, status: Status) -> str:
 def fingerprint(request: Request):
     # Preserve existing text-only journal keys and bind new jobs to the exact file list.
     data = [request.peer, request.text, request.attachments or False]
+    if parse_task(request.text)[0].startswith(CLOUD):
+        data.append(request.from_agent)
     return hashlib.sha256(json.dumps(data).encode()).hexdigest()
 
 
@@ -94,12 +104,12 @@ class Worker:
         status = self.client.status(mid)
         project, task = parse_task(request.text)
         policy = self.settings.policy(project)
-        if (not policy or request.peer not in policy.peers or status.peer != request.peer
+        if (not policy or not authorized(policy, request, status)
                 or request.wake not in ("now", "batch")):
             return
         job = self.journal.get(mid)
         digest = fingerprint(request)
-        if job and job["fingerprint"] != digest:
+        if job and (job["fingerprint"] != digest or job["project"] != project):
             log.error("id=%s changed request, refusing reuse", mid)
             return
         if job and job["phase"] in ("done", "expired"):
@@ -116,10 +126,11 @@ class Worker:
 
         if job and job["phase"] != "preparing":
             # After a possible submit, never start another turn. Only read the exact saved one.
-            if not job["turn_id"]:
+            # Cloud exec exposes a thread ID, but no recoverable local App Server turn.
+            if isinstance(policy, CloudEnvironment) or not job["turn_id"]:
                 if job["phase"] != "uncertain":
                     self.journal.save(mid, "uncertain")
-                    log.warning("id=%s no confirmed turn id, inspect thread manually", mid)
+                    log.warning("id=%s no recoverable turn, inspect thread manually", mid)
                 return
             with self.server(self.settings.codex_exe) as app:
                 result = app.recover(job["thread_id"], job["turn_id"])
@@ -133,13 +144,46 @@ class Worker:
             if not job:
                 self.journal.claim(mid, digest, project)
             if action == "blocked":
-                result = "blocked", "Please provide a non-empty text task."
+                result = ("blocked", "Cloud requests must be text only. Attachments were not sent."
+                          if task else "Please provide a non-empty text task.")
             else:
-                result = self._execute(mid, request, project, policy, task)
+                if isinstance(policy, CloudEnvironment):
+                    result = self._execute_cloud(mid, request, project, policy, task)
+                else:
+                    result = self._execute(mid, request, project, policy, task)
                 if not result:
                     return
         self.journal.save(mid, "ready", outcome=result[0], result=result[1])
         self._deliver(mid, self.client.status(mid))
+
+    def _execute_cloud(self, mid, request, project, policy, task):
+        def started(tid):
+            self.journal.save(mid, "running", thread_id=tid)
+            log.info("id=%s project=%s thread=%s running", mid, project, tid)
+            try:
+                self.client.respond(mid, "running", f"Codex Cloud 已在 {project[len(CLOUD):]} 启动任务。",
+                                    deadline=min(end, time.monotonic() + 15))
+            except YobiruError:
+                log.warning("id=%s progress unconfirmed, tracking Cloud task", mid)
+
+        try:
+            exe = self.settings.codex_exe or find_codex()
+            if self.client.read(mid) != request:
+                return None
+            status = self.client.status(mid)
+            if decision(self.settings, request, status) != "dispatch":
+                return None
+            end = time.monotonic() + min(self.settings.timeout_seconds, status.deadline - 3 - time.time())
+            if end <= time.monotonic():
+                return None
+            # The CLI submits as soon as stdin closes. Persist intent before launching.
+            self.journal.save(mid, "dispatching")
+            return run_cloud(exe, policy.environment_id, task, end - time.monotonic(), started)
+        except (CodexError, OSError) as exc:
+            log.warning("id=%s Cloud error=%s", mid, type(exc).__name__)
+            if self.journal.get(mid)["phase"] == "preparing" or isinstance(exc, FileNotFoundError):
+                return "blocked", "找不到可用的 Codex Cloud CLI。"
+            return "blocked", "未能确认云端任务结果。请先核对原云端会话，Bridge 不会自动重发。"
 
     def _execute(self, mid, request, project, policy, task):
         if request.attachments:
@@ -187,8 +231,9 @@ class Worker:
     def _deliver(self, mid, status):
         job = self.journal.get(mid)
         request = self.client.read(mid)
+        policy = self.settings.policy(job["project"])
         if (not request or fingerprint(request) != job["fingerprint"]
-                or request.peer != status.peer):
+                or not policy or not authorized(policy, request, status)):
             return
         outcome = job["outcome"]
         if status.state not in FINAL_STATES:
@@ -201,7 +246,7 @@ class Worker:
             self.client.respond(mid, outcome, job["result"])
             self.journal.save(mid, "reported")
             status = self.client.status(mid)
-        if (status.state != outcome or status.peer != request.peer
+        if (status.state != outcome or not authorized(policy, request, status)
                 or status.final_text != job["result"]):
             log.error("id=%s inconsistent terminal state, withholding ack", mid)
             return
