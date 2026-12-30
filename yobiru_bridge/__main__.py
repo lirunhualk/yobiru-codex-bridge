@@ -25,9 +25,10 @@ def show(**values):
 
 def doctor(settings, client):
     client.check()
-    if settings.grok_cloud:
+    if settings.allow_cloud or settings.grok_cloud:
         check_cloud_cli(settings.codex_exe or find_codex())
-        show(grok_cloud=sorted(settings.grok_cloud), check="cli_options_ok")
+        show(allow_cloud=settings.allow_cloud, cloud_environments=sorted(settings.cloud_environments),
+             grok_cloud=sorted(settings.grok_cloud), check="cli_options_ok")
     with AppServer(settings.codex_exe) as app:
         try:
             account = app.call("account/read", {})

@@ -71,7 +71,7 @@ def _stream(proc, prompt, events, end):
 
 def run_cloud(exe: Path, environment_id: str, task: str, timeout: float,
               on_started: Callable[[str], None]) -> tuple[str, str]:
-    """Only the validated, locally configured ID is passed as an argument."""
+    """Only the validated saved environment ID is passed as an argument."""
     end = time.monotonic() + timeout
     _remaining(end)
     command = [str(exe), "exec", "--cloud", "--env", environment_id,

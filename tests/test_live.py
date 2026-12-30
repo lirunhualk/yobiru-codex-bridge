@@ -1,4 +1,4 @@
-"""Explicit opt-in. Uses real local Codex turns, never the user's Yobiru inbox."""
+"""Explicit opt-in. Uses real Codex turns, never the user's Yobiru inbox."""
 
 import json
 import os
@@ -59,18 +59,19 @@ class LiveTest(unittest.TestCase):
                 "request": {"timeout_seconds": 300, "reply_port": 7766, "transport": "pull", "uploads": []},
             }
             if cloud:
-                env["from_agent"] = "grok"
+                env["from_agent"] = "research"
             received = dict(at=stamp, peer=dict(node=node, stable_id="bridge-test", dns_name="test.example.ts.net"),
                             agent="codex", agent_status="known", wake=dict(requested="batch", effective="batch"))
             core["accept_request"](ctx, dict(envelope=env, received=received))
             core["recover_request_inbox"](ctx)
             config = home / "bridge.toml"
-            cloud_config = (f"[grok_cloud.demo]\nenvironment_id = {json.dumps(cloud)}\n"
-                            f"peers = ['{node}']\n") if cloud else ""
+            if cloud:
+                route = f"allow_cloud = true\n[cloud_environments]\ndemo = {json.dumps(cloud)}\n"
+            else:
+                route = f"[projects.bridge]\npath = {json.dumps(str(root))}\npeers = ['{node}']\n"
             config.write_text(
                 f"yobiru_cli = {json.dumps(str(cli))}\nyobiru_home = {json.dumps(str(home))}\n"
-                f"allow_replies = true\n[projects.bridge]\npath = {json.dumps(str(root))}\npeers = ['{node}']\n"
-                + cloud_config,
+                f"allow_replies = true\n{route}",
                 encoding="utf-8",
             )
             command = [sys.executable, "-m", "yobiru_bridge", "--config", str(config)]

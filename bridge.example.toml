@@ -7,6 +7,9 @@ agent = 'codex'
 poll_seconds = 15
 timeout_seconds = 86400
 allow_replies = false
+# 开启后，通过 Yobiru 接收端验证的所有 agent 均可指定任意可访问的云环境。
+# 必须同时开启 allow_replies。云端授权不改变本机项目权限。
+allow_cloud = false
 # 无项目任务单独授权。只填已在某个项目 peers 中核实的设备。
 # 完整权限允许以当前账号读写本机、执行命令和联网，不会逐项确认。
 no_project_full_access_peers = []
@@ -26,8 +29,6 @@ full_access_peers = []
 # peers = ['other-computer.example.ts.net']
 # read_only_shell = false
 
-# 可选。每个别名单独授权，仅用于 Grok 的纯文本云端请求。
-# 填入已保存的 Codex Cloud 环境 ID 和已核实、列入项目 peers 的设备。
-# [grok_cloud.demo]
-# environment_id = 'replace-with-saved-environment-id'
-# peers = ['replace-with-verified-peer.invalid']
+# 可选的名称索引。直接使用完整的环境 ID 无需登记。
+# [cloud_environments]
+# demo = 'replace-with-saved-environment-id'

@@ -1,6 +1,6 @@
 # Yobiru Codex Bridge
 
-在 Windows 用户登录后常驻，定期从本机 [Yobiru](https://github.com/chekusu/yobiru) 收件箱提取带跟踪的任务。默认在本机创建指定项目或无项目的 Codex App 线程。经单独授权的 Grok Bot 还可指定 Codex Cloud 环境开发。每个请求只提交一次模型任务，执行进度和结果沿原请求返回。普通消息、回执、过期请求和已在执行的任务不会启动模型。
+在 Windows 用户登录后常驻，定期从本机 [Yobiru](https://github.com/chekusu/yobiru) 收件箱提取带跟踪的任务。默认在本机创建指定项目或无项目的 Codex App 线程。开启云端执行后，所有通过 Yobiru 接收端验证的 agent 都能指定当前账号可用的 Codex Cloud 环境开发。每个请求只提交一次模型任务，执行进度和结果沿原请求返回。普通消息、回执、过期请求和已在执行的任务不会启动模型。
 
 ```text
 Yobiru 接收端 → 本机收件箱 → Bridge ┬→ Codex App Server → 本机线程
@@ -61,30 +61,33 @@ project: agent_eval
 
 指定项目时只检查对应项目的 `peers`。项目头格式错误、未知项目或未授权设备的请求保留待处理，不会转为无项目任务。任务正文不能为空，即使带附件也需要写明任务。
 
-### Grok Bot 指定云环境开发
+### 通过 Yobiru 指定云环境开发
 
-每个环境单独授权，默认关闭。在本机 `bridge.toml` 里为已保存的 Codex Cloud 环境添加别名，例如：
+在本机 `bridge.toml` 首个表之前设置顶层开关。开启前请核对 Yobiru 接收端的设备访问策略。
 
 ```toml
-[grok_cloud.demo]
-environment_id = 'replace-with-saved-environment-id'
-peers = ['replace-with-verified-peer.invalid']
+allow_replies = true
+allow_cloud = true
+
+# 可选的名称索引
+[cloud_environments]
+demo = 'replace-with-saved-environment-id'
 ```
 
-1. 在 Codex 中核对环境、绑定仓库和访问权限，填入该环境的 `environmentConfigId`（CLI 的 `--env` 参数）。别名遵循项目别名的命名规则。可以添加多个环境，真实 ID 仅保存在本机。
-2. 在 `peers` 中填入已通过 `preview` 核对、已列入某个项目 `peers` 的 Grok 设备身份。云端权限独立于本机完整权限。收件记录和请求账本的 `from_agent` 必须均为 `grok`。同一设备上的发送方可自行指定该标签，只授权可信设备。
-3. 运行 `python -m yobiru_bridge doctor` 检查登录和 CLI 参数支持。此检查不会提交云任务，也不能验证目标环境是否可运行。空闲时重启 Bridge。
+**开启后，所有通过 Yobiru 接收端验证的发送方都能使用当前账号可访问的全部云环境，包括新建的环境。** Bridge 核对收件设备身份和请求账本，接受任意或缺省的 `from_agent`。云端请求无需列入本机项目的 `peers`，也不授予本机命令、桌面或项目权限。仅运行云端任务时可以省略 `[projects.*]`。
 
-让 Grok 发送纯文本跟踪请求，第一行用 `云环境：demo` 或 `cloud: demo`，下一行写明开发要求、目标仓库和提交方式。例如：
+发送纯文本跟踪请求。第一行用 `云环境：demo` 或 `cloud: demo`，下一行写明开发要求、目标仓库和提交方式。也可以将 `demo` 换成完整的 `environmentConfigId`，直接指定未登记的环境。保留 ID 的大小写及工作区前缀。
 
 ```text
 云环境：demo
 请在该环境绑定的仓库实现需求并运行测试。将代码推送至独立分支，回报分支、提交和测试结果。
 ```
 
-也支持以「请在名为 demo 的 Codex 云环境中，开发……」或「请在 demo 云环境里开发……」开头。普通正文提及环境名不会触发云端执行。只写一个目标，避免与项目头混用。未配置、格式错误、身份不匹配的显式路由保留待处理，不会回退到本机。带附件的云请求会返回 `blocked`，不取件、不上传。
+也支持以「请在名为 demo 的 Codex 云环境中，开发……」或「请在 demo 云环境里开发……」开头。普通正文提及环境名不会触发云端执行。只写一个目标，避免与项目头混用。格式错误或身份不匹配的显式路由保留待处理。未知名称或带附件的云请求会返回 `blocked`，不取件、不上传、不回退到本机。
 
-Bridge 使用 `codex exec --cloud --env <已配置的 ID> --json --skip-git-repo-check -`，从空临时目录启动，通过标准输入传入任务。云端使用该环境的仓库、网络和账号权限，消耗 Codex 额度。无需桌面解锁或 SSH。请为长任务设置充足的 Yobiru 截止时间。
+`[cloud_environments]` 只提供名称到 ID 的映射。别名使用项目别名的命名规则，也支持 `"default environment"`。新建、改名或重建环境后可立即使用完整 ID，按名称调用时请更新索引。运行 `python -m yobiru_bridge doctor` 检查登录和 CLI 参数支持，空闲时重启 Bridge。检查不会提交云任务。默认 `allow_cloud = false`，旧版 `[grok_cloud.*]` 保留原授权范围。开启后旧版别名也可供全部已验证发送方使用。
+
+Bridge 使用 `codex exec --cloud --env <环境 ID> --json --skip-git-repo-check -`，从空临时目录启动，通过标准输入传入任务。云端使用该环境的仓库、网络和账号权限，消耗 Codex 额度。无需桌面解锁或 SSH。请为长任务设置充足的 Yobiru 截止时间。
 
 收到云线程 ID 和回合启动事件后才回报 `running`。CLI 正常退出且回合完成时才采纳结构化结果。可在 `status` 查看 `cloud:demo` 和云线程 ID。CLI 不提供本机回合 ID。连接中断或超时后云端可能仍在运行，重启时无法确认的任务标记为 `uncertain`，不会重新提交或用本机线程接管。请先核对原云端会话。每个新请求独立创建云线程，已有终态的旧任务不会自动重跑。
 

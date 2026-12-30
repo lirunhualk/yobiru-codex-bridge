@@ -20,10 +20,15 @@ def expired(status: Status):
 
 
 def authorized(policy, request: Request, status: Status) -> bool:
-    # The peer is authenticated. The sender-selected agent is only an extra restriction.
-    return (request.peer == status.peer and request.peer in policy.peers
-            and (not isinstance(policy, CloudEnvironment)
-                 or request.from_agent == status.from_agent == "grok"))
+    # Yobiru.read has checked the receiver's peer access policy, agent and envelope.
+    if not request.peer or request.peer != status.peer:
+        return False
+    if isinstance(policy, CloudEnvironment):
+        if policy.all_yobiru_agents:
+            return True
+        # Keep older, individually authorized Grok installations opt-in.
+        return request.peer in policy.peers and request.from_agent == status.from_agent == "grok"
+    return request.peer in policy.peers
 
 
 def decision(settings: Settings, request: Request, status: Status) -> str:
@@ -43,7 +48,8 @@ def decision(settings: Settings, request: Request, status: Status) -> str:
         return "unknown_project"
     if not authorized(project, request, status):
         return "untrusted"
-    if not body or (isinstance(project, CloudEnvironment) and request.attachments):
+    if not body or (isinstance(project, CloudEnvironment)
+                    and (request.attachments or not project.environment_id)):
         return "blocked"
     return "dispatch"
 
@@ -144,8 +150,12 @@ class Worker:
             if not job:
                 self.journal.claim(mid, digest, project)
             if action == "blocked":
-                result = ("blocked", "Cloud requests must be text only. Attachments were not sent."
-                          if task else "Please provide a non-empty text task.")
+                if not task:
+                    result = "blocked", "Please provide a non-empty text task."
+                elif request.attachments:
+                    result = "blocked", "Cloud requests must be text only. Attachments were not sent."
+                else:
+                    result = "blocked", "未找到该云环境名称。请用“云环境：完整环境 ID”作为首行重新发送。"
             else:
                 if isinstance(policy, CloudEnvironment):
                     result = self._execute_cloud(mid, request, project, policy, task)
@@ -161,7 +171,7 @@ class Worker:
             self.journal.save(mid, "running", thread_id=tid)
             log.info("id=%s project=%s thread=%s running", mid, project, tid)
             try:
-                self.client.respond(mid, "running", f"Codex Cloud 已在 {project[len(CLOUD):]} 启动任务。",
+                self.client.respond(mid, "running", "Codex Cloud 已在指定云环境启动任务。",
                                     deadline=min(end, time.monotonic() + 15))
             except YobiruError:
                 log.warning("id=%s progress unconfirmed, tracking Cloud task", mid)
