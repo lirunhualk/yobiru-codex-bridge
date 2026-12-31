@@ -9,7 +9,9 @@ from unittest.mock import MagicMock, Mock, call, patch
 
 from yobiru_bridge.__main__ import doctor, preview
 from yobiru_bridge.codex import CodexError
-from yobiru_bridge.config import CloudEnvironment, NO_PROJECT, Project, Settings, load, parse_task
+from yobiru_bridge.config import (
+    CloudEnvironment, NO_PROJECT, PENDING_PROJECT, Project, Settings, load, parse_task,
+)
 from yobiru_bridge.store import Journal, exclusive, recent
 from yobiru_bridge.worker import Worker, decision, fingerprint
 from yobiru_bridge.yobiru import Attachment, Request, Status, YobiruError
@@ -19,6 +21,40 @@ MID = "abcd1234"
 
 
 class ConfigTests(unittest.TestCase):
+    def test_discovery_and_classification_are_independent_opt_ins(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "bridge.toml"
+            base = (f"yobiru_cli = {json.dumps(str(Path(tmp) / 'cli'))}\n"
+                    f"yobiru_home = {json.dumps(tmp)}\nallow_all_local_projects = true\n")
+            cfg.write_text(base)
+            settings = load(cfg)
+            self.assertTrue(settings.allow_all_local_projects)
+            self.assertFalse(settings.codex_project_routing)
+            self.assertFalse(settings.policy(NO_PROJECT).peers)
+            self.assertFalse(settings.allow_cloud)
+            cfg.write_text(base + "codex_project_routing = true\n")
+            self.assertTrue(load(cfg).codex_project_routing)
+            cfg.write_text(base + f"[projects.custom]\npath = {json.dumps(tmp)}\n")
+            self.assertTrue(load(cfg).policy("custom").full_access("node:abcd"))
+            for bad in (base.replace("true", "1"), base + 'codex_project_routing = "true"\n'):
+                cfg.write_text(bad)
+                with self.assertRaises(ValueError):
+                    load(cfg)
+
+    def test_natural_local_preserves_task_and_rejects_conflicts(self):
+        text = "请在本机的 Sample-App 项目中开发新功能。不要使用云环境。\n请运行测试。"
+        self.assertEqual(parse_task(text), ("sample-app", text))
+        self.assertEqual(parse_task("项目：sample-app\n" + text), ("sample-app", text))
+        for prefix in ("project: other\n", "cloud: other\n", "云环境：other\n"):
+            self.assertEqual(parse_task(prefix + text), ("", ""))
+        self.assertEqual(parse_task("cloud: demo\n请在 sample-app 仓库里开发。"),
+                         ("cloud:demo", "请在 sample-app 仓库里开发。"))
+        for invalid in ("请在 ../office 项目中测试。", "请在 office 和 other 项目中开发。",
+                        "项目：office\nproject: other\nrun",
+                        "请在 office 项目中开发，另外请在 other 项目中开发。"):
+            self.assertEqual(parse_task(invalid), ("", ""))
+        self.assertEqual(parse_task("请在 office 项目中进行以下工作：\n1. 修复问题。")[0], "office")
+
     def test_project_header_cannot_inject_a_path_or_match_free_text(self):
         for header in ("YOBIRU-OFFICE-TASK:", "project: office\n", "项目：office\r\n"):
             self.assertEqual(parse_task(header + " 正文"), ("office", "正文"))
@@ -61,6 +97,8 @@ class ConfigTests(unittest.TestCase):
             config.write_text(text)
             cfg = load(config)
             self.assertFalse(cfg.allow_replies)
+            self.assertFalse(cfg.allow_all_local_projects)
+            self.assertFalse(cfg.codex_project_routing)
             self.assertFalse(cfg.projects["office"].read_only_shell)
             self.assertEqual(cfg.projects["office"].full_access_peers, frozenset())
             self.assertEqual(cfg.policy(NO_PROJECT).full_access_peers, frozenset())
@@ -212,6 +250,187 @@ class WorkerTests(unittest.TestCase):
             self.assertEqual((job["outcome"], job["result"]), (state, text))
         self.responses.append(state)
         self.status = replace(self.status, state=state, started=True, final_text=text)
+
+    def discover(self, text):
+        root = self.settings.yobiru_home / "sample-app"
+        root.mkdir()
+        self.app.projects.return_value = [
+            dict(id="project-id", name="sample-app", roots=[dict(path=str(root))]),
+        ]
+        self.settings = replace(self.settings, projects={}, allow_all_local_projects=True,
+                                codex_project_routing=True)
+        self.req = replace(self.req, text=text, peer="node:abcd", from_agent="new-agent")
+        self.status = replace(self.status, peer=self.req.peer)
+        self.restart()
+        return root
+
+    def test_automatic_discovery_routes_directly_with_full_access_and_no_classifier(self):
+        task = "请在本机的 sample-app 项目中开发新功能。不要使用云环境。\n第二行"
+        path = self.discover(task)
+        with patch("yobiru_bridge.__main__.AppServer", self.server), \
+                patch("yobiru_bridge.__main__.show") as show:
+            preview(self.settings, self.client)
+            self.assertEqual(show.call_args.kwargs["project"], "sample-app")
+            self.assertTrue(show.call_args.kwargs["full_access"])
+            self.assertEqual(show.call_args.kwargs["action"], "dispatch")
+        self.app.start.assert_not_called()
+        self.worker.process(MID)
+        self.restart()
+        self.worker.process(MID)
+        self.app.classify_project.assert_not_called()
+        self.app.project_id.assert_called_once_with(path)
+        self.app.start.assert_called_once_with(path, "project-id", False, full_access=True)
+        self.app.submit.assert_called_once()
+        self.assertEqual(self.app.submit.call_args.args[1], task)
+        self.assertEqual(self.journal.get(MID)["project"], "sample-app")
+        self.assertEqual(self.journal.get(MID)["project_id"], "project-id")
+        self.assertEqual(self.responses, ["running", "completed"])
+
+    def test_discovery_does_not_bypass_receiver_or_enable_other_routes(self):
+        self.discover("项目：sample-app\nrun")
+        self.status = replace(self.status, peer="node:9999")
+        self.worker.process(MID)
+        self.server.assert_not_called()
+        self.status = replace(self.status, peer=self.req.peer)
+        for text in ("今天的天气", "cloud: sample-app\nrun", "请在 ghost 项目中开发。",
+                     "请在 sample-app 和 ghost 项目中开发。"):
+            self.req = replace(self.req, text=text)
+            self.worker.process(MID)
+        self.app.classify_project.assert_not_called()
+        self.app.start.assert_not_called()
+        self.assertIsNone(self.journal.get(MID))
+
+    def test_discovery_does_not_drop_configured_projectless_peers(self):
+        self.worker.settings = replace(self.settings, allow_all_local_projects=True,
+                                       codex_project_routing=True)
+        self.app.projects.return_value = []
+        self.req = replace(self.req, text="检查一段文本")
+        self.worker.process(MID)
+        self.app.start.assert_called_once_with(self.settings.no_project_dir, None, False, full_access=False)
+
+    def test_expired_message_skips_discovery(self):
+        self.discover("请在 sample-app 项目中运行测试")
+        self.status = replace(self.status, overdue=True)
+        self.worker.process(MID)
+        self.server.assert_not_called()
+
+    def test_discovery_refreshes_new_projects_and_rejects_ambiguous_names(self):
+        path = self.discover("project: sample-app\nrun")
+        projects = self.app.projects.return_value
+        other = dict(id="second", name="sample-app", roots=[dict(path=str(path.parent))])
+        self.app.projects.side_effect = [[], projects + [other], projects]
+        self.worker.process(MID)
+        self.worker.process(MID)
+        self.app.start.assert_not_called()
+        self.worker.process(MID)
+        self.app.start.assert_called_once_with(path, "project-id", False, full_access=True)
+
+    def test_local_directive_respects_configured_grants_even_if_no_project_is_unrestricted(self):
+        self.worker.settings = replace(self.settings, no_project_full_access_peers={self.req.peer})
+        for alias in ("other", "missing"):
+            self.req = replace(self.req, text=f"请在 {alias} 项目里测试")
+            self.worker.process(MID)
+        self.server.assert_not_called()
+        self.req = replace(self.req, text="请在 office 项目里测试")
+        self.worker.process(MID)
+        self.app.start.assert_called_once_with(self.settings.projects["office"].path,
+                                               "project-id", False, full_access=False)
+
+    def test_classification_preview_execution_and_recovery(self):
+        text = "有个功能要开发，代码放在 Sample-App 里。\n其余内容仅给执行线程。"
+        path = self.discover(text)
+        with patch("yobiru_bridge.__main__.AppServer", self.server), \
+                patch("yobiru_bridge.__main__.show") as show:
+            preview(self.settings, self.client)
+            self.assertEqual(show.call_args.kwargs["action"], "classify_project")
+            self.assertEqual(show.call_args.kwargs["project"], PENDING_PROJECT)
+            self.assertIsNone(show.call_args.kwargs["full_access"])
+        self.app.classify_project.assert_not_called()
+        self.app.classify_project.return_value = "sample-app"
+        self.app.wait.side_effect = KeyboardInterrupt()
+        with self.assertRaises(KeyboardInterrupt):
+            self.worker.process(MID)
+        self.assertEqual(self.journal.get(MID)["project"], "sample-app")
+        self.restart()
+        self.app.projects.side_effect = CodexError("unavailable")
+        self.app.recover.return_value = ("completed", "ok")
+        self.worker.process(MID)
+        self.app.classify_project.assert_called_once()
+        args = self.app.classify_project.call_args.args
+        self.assertEqual(args[:3], (self.settings.no_project_dir, text.splitlines()[0], ("sample-app",)))
+        self.assertTrue(0 < args[3] < 500)
+        self.app.start.assert_called_once_with(path, "project-id", False, full_access=True)
+        self.app.submit.assert_called_once()
+        self.assertEqual(self.app.submit.call_args.args[1], text)
+        self.app.recover.assert_called_once_with("thread-id", "turn-id")
+        self.assertEqual(self.responses, ["running", "completed"])
+
+    def test_classification_rechecks_before_fetch_and_reuses_prepared_selection(self):
+        self.discover("帮忙开发功能，放到 sample-app。")
+        self.app.classify_project.return_value = "sample-app"
+        self.client.read.side_effect = [self.req, replace(self.req, text="changed")]
+        self.worker.process(MID)
+        self.app.start.assert_not_called()
+        self.client.fetch.assert_not_called()
+        self.assertEqual(self.journal.get(MID)["phase"], "preparing")
+        self.restart()
+        self.client.read.side_effect = lambda mid: self.req
+        self.worker.process(MID)
+        self.app.classify_project.assert_called_once()
+        self.app.submit.assert_called_once()
+
+    def test_classifier_never_grants_access_or_returns_unlisted_route(self):
+        self.worker.settings = replace(self.settings, codex_project_routing=True)
+        self.req = replace(self.req, text="修复 other 的导出。")
+        self.worker.process(MID)
+        self.server.assert_not_called()
+        self.req = replace(self.req, text="修复 office 的导出。", attachments=(Attachment("x", 0, "0"*64),))
+        self.app.classify_project.return_value = "other"
+        self.worker.process(MID)
+        self.assertEqual(self.responses, ["blocked"])
+        self.client.fetch.assert_not_called()
+        self.app.start.assert_not_called()
+        self.app.submit.assert_not_called()
+
+    def test_classifier_scope_excludes_paths_partial_names_and_later_mentions(self):
+        settings = replace(self.settings, codex_project_routing=True)
+        for text in ("office 是什么？", "检查 sub-office 的说明", "运行 office.py",
+                     "开发说明见 https://example.invalid/office", "检查文件\n项目：office",
+                     r"请检查 C:\tmp\office 下的文件"):
+            with self.subTest(text=text):
+                self.assertEqual(decision(settings, replace(self.req, text=text), self.status), "dispatch")
+        self.assertEqual(decision(settings, replace(self.req, text="修复 office 的问题"), self.status),
+                         "classify_project")
+
+    def test_classifier_timeout_fails_closed_without_no_project_execution(self):
+        self.discover("帮忙修复 sample-app 的导出。")
+        self.app.classify_project.side_effect = TimeoutError()
+        self.worker.process(MID)
+        self.assertEqual(self.responses, ["blocked"])
+        self.app.start.assert_not_called()
+        self.app.submit.assert_not_called()
+
+    def test_crash_during_selection_never_retries_or_starts_a_task(self):
+        self.discover("麻烦修复 sample-app 的导出。")
+        self.app.classify_project.side_effect = KeyboardInterrupt()
+        with self.assertRaises(KeyboardInterrupt):
+            self.worker.process(MID)
+        self.assertEqual(self.journal.get(MID)["phase"], "classifying")
+        self.restart()
+        self.worker.process(MID)
+        self.app.classify_project.assert_called_once()
+        self.app.start.assert_not_called()
+        self.assertEqual(self.responses, ["blocked"])
+
+    def test_pre_upgrade_turn_keeps_its_original_projectless_route(self):
+        self.req = replace(self.req, text="请在 other 项目中开发功能。")
+        self.journal.claim(MID, fingerprint(self.req), NO_PROJECT)
+        self.journal.save(MID, "running", thread_id="prior", turn_id="prior-turn")
+        self.app.recover.return_value = ("completed", "ok")
+        self.worker.process(MID)
+        self.app.recover.assert_called_once_with("prior", "prior-turn")
+        self.app.start.assert_not_called()
+        self.assertEqual(self.responses, ["completed"])
 
     def configure_cloud(self):
         self.req = replace(self.req, from_agent="grok", text="请在名为 demo 的 Codex 云环境中，开发。")

@@ -1,14 +1,16 @@
 """Local, explicit routing policy. No path or command comes from the envelope."""
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import os
 from pathlib import Path
 import re
 import tomllib
 
-NAME = r"[a-z0-9][a-z0-9_-]{0,62}"
+from .directives import NAME, local_directive
+
 # Display and journal label only. It cannot collide with a configured alias.
 NO_PROJECT = "无项目"
+PENDING_PROJECT = "待确认"
 HEADER = re.compile(
     rf"\A\s*(?:YOBIRU-({NAME})-TASK[：:]|(?:project|项目)[ \t]*[：:][ \t]*({NAME})[ \t]*(?:\r?\n|$))",
     re.IGNORECASE | re.ASCII,
@@ -38,6 +40,10 @@ class Project:
     peers: frozenset[str]
     read_only_shell: bool = False
     full_access_peers: frozenset[str] = frozenset()
+    all_yobiru_agents: bool = False
+
+    def full_access(self, peer: str) -> bool:
+        return self.all_yobiru_agents or peer in self.full_access_peers
 
 
 @dataclass(frozen=True)
@@ -65,6 +71,14 @@ class Settings:
     grok_cloud: dict[str, CloudEnvironment] = field(default_factory=dict)
     allow_cloud: bool = False
     cloud_environments: dict[str, str] = field(default_factory=dict)
+    codex_project_routing: bool = False
+    allow_all_local_projects: bool = False
+    # Runtime snapshot only. Keep configured peers independent of App renames.
+    discovered_projects: dict[str, Project] | None = field(default=None, repr=False)
+
+    @property
+    def local_projects(self):
+        return self.discovered_projects if self.discovered_projects is not None else self.projects
 
     @property
     def state_dir(self):
@@ -91,7 +105,14 @@ class Settings:
             # Reuse verified identities, never their project permissions.
             return Project(self.no_project_dir, _all_peers(self.projects),
                            full_access_peers=self.no_project_full_access_peers)
-        return self.projects.get(name)
+        if name == PENDING_PROJECT:
+            # Journal-only label for a classifier that can only return a blocked reply.
+            return Project(self.no_project_dir, _all_peers(self.projects),
+                           all_yobiru_agents=self.allow_all_local_projects)
+        policy = self.local_projects.get(name)
+        if policy and self.allow_all_local_projects:
+            return replace(policy, all_yobiru_agents=True)
+        return policy
 
 
 def parse_task(text: str) -> tuple[str, str]:
@@ -99,21 +120,28 @@ def parse_task(text: str) -> tuple[str, str]:
     cloud = CLOUD_HEADER.match(text) or CLOUD_DIRECTIVE.match(text)
     if cloud:
         body = text[cloud.end():].strip()
-        if HEADER_PREFIX.match(body) or CLOUD_PREFIX.match(body):
+        if (HEADER_PREFIX.match(body) or CLOUD_PREFIX.match(body)
+                or (re.match(r"(?:请|麻烦)?你?(?:帮我|帮忙)?(?:在|到)\s*本[机地]", body)
+                    and local_directive(body) is not None)):
             return "", ""
         target = cloud[1]
         if not re.fullmatch(CLOUD_ID, target):
             target = target.lower()
         return CLOUD + target, body
-    if CLOUD_PREFIX.match(text):
-        return "", ""
     match = HEADER.match(text)
     if match:
+        name = (match[1] or match[2]).lower()
         body = text[match.end():].strip()
-        if CLOUD_PREFIX.match(body):
+        local = local_directive(body)
+        if (HEADER_PREFIX.match(body) or local not in (None, name)
+                or (local is None and CLOUD_PREFIX.match(body))):
             return "", ""
-        return (match[1] or match[2]).lower(), body
-    if HEADER_PREFIX.match(text):
+        return name, body
+    local = local_directive(text)
+    if local is not None:
+        # Keep the directive: it also contains task instructions and constraints.
+        return (local, text) if local else ("", "")
+    if HEADER_PREFIX.match(text) or CLOUD_PREFIX.match(text):
         return "", ""  # Never downgrade a malformed explicit route.
     return NO_PROJECT, text
 
@@ -146,19 +174,20 @@ def _authorized_peers(table, key, trusted: frozenset[str]) -> frozenset[str]:
 def load(path: Path) -> Settings:
     with path.open("rb") as stream:
         raw = tomllib.load(stream)
-    if set(raw) - Settings.__dataclass_fields__.keys():
+    if set(raw) - Settings.__dataclass_fields__.keys() or "discovered_projects" in raw:
         raise ValueError("Unknown setting")
     allow_cloud = _flag(raw, "allow_cloud")
+    allow_all_local_projects = _flag(raw, "allow_all_local_projects")
     projects = {}
     local = raw.get("projects", {})
-    if not isinstance(local, dict) or (not local and not allow_cloud):
-        raise ValueError("Configure at least one project or enable Cloud execution")
+    if not isinstance(local, dict) or not (local or allow_cloud or allow_all_local_projects):
+        raise ValueError("Configure a project or enable local project discovery or Cloud execution")
     for name, row in local.items():
         if (not re.fullmatch(NAME, name) or not isinstance(row, dict)
                 or set(row) - {"path", "peers", "read_only_shell", "full_access_peers"}):
             raise ValueError("Invalid project name or setting")
-        peers = row.get("peers")
-        if not isinstance(peers, list) or not peers or not all(
+        peers = row.get("peers", [])
+        if not isinstance(peers, list) or (not peers and not allow_all_local_projects) or not all(
             isinstance(peer, str) and re.fullmatch(r"(?:node:[0-9a-f]+|[a-z0-9][a-z0-9.-]*)", peer)
             for peer in peers
         ):
@@ -211,4 +240,6 @@ def load(path: Path) -> Settings:
         agent, projects, exe, _flag(raw, "allow_replies"), poll, timeout,
         _authorized_peers(raw, "no_project_full_access_peers", _all_peers(projects)), environments,
         allow_cloud=allow_cloud, cloud_environments=index,
+        codex_project_routing=_flag(raw, "codex_project_routing"),
+        allow_all_local_projects=allow_all_local_projects,
     )

@@ -7,6 +7,11 @@ agent = 'codex'
 poll_seconds = 15
 timeout_seconds = 86400
 allow_replies = false
+# 允许全部通过接收端验证的设备，以完整权限操作所有已登记的本地 Codex 项目。
+# 开启后自动读取项目列表，可省略下面的项目表。无项目与云环境单独授权。
+allow_all_local_projects = false
+# 自由表述可额外调用一次临时只读 Codex 分类。明确项目指令始终直接识别。
+codex_project_routing = false
 # 开启后，通过 Yobiru 接收端验证的所有 agent 均可指定任意可访问的云环境。
 # 必须同时开启 allow_replies。云端授权不改变本机项目权限。
 allow_cloud = false

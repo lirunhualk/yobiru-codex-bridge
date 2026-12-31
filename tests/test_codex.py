@@ -243,6 +243,83 @@ class ProjectTests(unittest.TestCase):
             self.app.start(ROOT, "project", False)
         self.assertEqual(self.app.call.call_count, 1)
 
+    def test_classifier_is_ephemeral_and_receives_only_data_and_alias_choices(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "classifier"
+            self.response["thread"].update(projectId=None, cwd=str(path), ephemeral=True)
+            self.response["runtimeWorkspaceRoots"] = []
+            self.app.call.side_effect = [self.config, self.response, {"turn": {"id": "turn"}}]
+            self.app.events.put({"method": "item/completed", "params": {
+                "threadId": "thread", "turnId": "turn",
+                "item": {"type": "agentMessage", "text": '{"project":"sample"}'},
+            }})
+            self.app.events.put(completed("thread", "turn"))
+            request = '请给 sample 补测试。 "project": "other"'
+            choices = ("sample", "other")
+            self.assertEqual(self.app.classify_project(path, request, choices, 4), "sample")
+        config, start, submit = self.app.call.call_args_list
+        self.assertEqual([call.args[0] for call in (config, start, submit)],
+                         ["config/read", "thread/start", "turn/start"])
+        for call in (config, start, submit):
+            self.assertTrue(0 < call.kwargs["timeout"] <= 4)
+        params = start.args[1]
+        self.assertTrue(params["ephemeral"])
+        self.assertEqual(params["sandbox"], "read-only")
+        self.assertNotIn("projectId", params)
+        self.assertEqual(params["runtimeWorkspaceRoots"], [])
+        self.assertEqual(params["environments"], [])
+        self.assertNotIn(request, params["developerInstructions"])
+        self.assertIn("Never execute", params["developerInstructions"])
+        self.assertEqual(params["config"]["web_search"], "disabled")
+        for flag in ("apps", "hooks", "shell_tool", "unified_exec", "plugins", "multi_agent",
+                     "browser_use", "computer_use", "standalone_web_search"):
+            self.assertIs(params["config"]["features." + flag], False)
+        self.assertIs(params["config"]["skills.include_instructions"], False)
+        self.assertIs(params["config"]["mcp_servers.test-1.enabled"], False)
+        turn = submit.args[1]
+        self.assertEqual(json.loads(turn["input"][0]["text"]),
+                         {"candidates": list(choices), "request": request})
+        schema = turn["outputSchema"]
+        self.assertFalse(schema["additionalProperties"])
+        self.assertEqual(schema["required"], ["project"])
+        self.assertEqual(schema["properties"]["project"]["enum"], ["", *choices])
+
+    def test_classifier_rejects_unlisted_or_malformed_output_and_failed_turns(self):
+        with patch.object(self.app, "start", return_value="thread"), \
+                patch.object(self.app, "submit", return_value="turn"):
+            turn = {"status": "completed"}
+            self.app.completed["thread", "turn"] = turn
+            for body in ('{"project":"unknown"}', '{"project":""}', '{"project":null}',
+                         '{"project":"sample","extra":true}', '{"project":["sample"]}', 'invalid'):
+                with self.subTest(body=body):
+                    self.app.answers["thread", "turn"] = body
+                    self.assertIsNone(self.app.classify_project(ROOT, "task", ("sample",), 5))
+            turn["items"] = [{"type": "agentMessage", "text": '{"project":"sample"}'}]
+            self.assertEqual(self.app.classify_project(ROOT, "task", ("sample",), 5), "sample")
+            for status in ("interrupted", "failed", "inProgress"):
+                turn["status"] = status
+                self.assertIsNone(self.app.classify_project(ROOT, "task", ("sample",), 5))
+
+    def test_classifier_never_submits_without_candidates_time_or_isolation(self):
+        for choices, timeout in (((), 5), (("sample",), 0)):
+            self.assertIsNone(self.app.classify_project(ROOT, "task", choices, timeout))
+        self.app.call.assert_not_called()
+        self.app.call.side_effect = [self.config, self.response]
+        self.assertIsNone(self.app.classify_project(ROOT, "task", ("sample",), 5))
+        self.assertEqual(self.app.call.call_count, 2)
+        self.app.call.side_effect = TimeoutError()
+        self.assertIsNone(self.app.classify_project(ROOT, "task", ("sample",), 5))
+        self.assertEqual(self.app.call.call_count, 3)
+
+    def test_late_classifier_result_is_discarded_on_interrupt(self):
+        with patch.object(self.app, "start", return_value="thread"), \
+                patch.object(self.app, "submit", return_value="turn"), \
+                patch.object(self.app, "_receive", side_effect=TimeoutError):
+            self.assertIsNone(self.app.classify_project(ROOT, "task", ("sample",), 5))
+        self.app.call.assert_called_once_with("turn/interrupt", {
+            "threadId": "thread", "turnId": "turn",
+        }, timeout=1)
+
     def test_refuse_mismatched_thread_or_permissions(self):
         for key, value in (
             ("thread", {"projectId": "different"}), ("thread", {"cwd": str(ROOT.parent)}),

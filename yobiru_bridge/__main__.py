@@ -12,9 +12,9 @@ import time
 
 from .cloud import check_cloud_cli
 from .codex import AppServer, CodexError, find_codex
-from .config import NO_PROJECT, Project, load, parse_task
+from .config import CLOUD, NO_PROJECT, PENDING_PROJECT, Project, load, parse_task
 from .store import Journal, exclusive, recent
-from .worker import Worker, decision
+from .worker import Worker, decision, ineligible, routing_settings
 from .yobiru import Yobiru, YobiruError
 
 
@@ -25,6 +25,12 @@ def show(**values):
 
 def doctor(settings, client):
     client.check()
+    if settings.allow_all_local_projects:
+        settings = routing_settings(settings, NO_PROJECT, AppServer)
+        show(allow_all_local_projects=True, aliases=sorted(settings.local_projects),
+             codex_project_routing=settings.codex_project_routing)
+        if not settings.local_projects:
+            raise CodexError("No unambiguous local Codex projects")
     if settings.allow_cloud or settings.grok_cloud:
         check_cloud_cli(settings.codex_exe or find_codex())
         show(allow_cloud=settings.allow_cloud, cloud_environments=sorted(settings.cloud_environments),
@@ -39,10 +45,17 @@ def doctor(settings, client):
             account = app.call("account/read", {})
         if not account.get("account"):
             raise CodexError("Sign into the local Codex App first")
-        for name in (NO_PROJECT, *settings.projects):
+        checked = set()
+        for name in (NO_PROJECT, *settings.local_projects):
             project = settings.policy(name)
+            modes = {True} if project.all_yobiru_agents else {
+                project.full_access(peer) for peer in project.peers
+            }
+            if settings.allow_all_local_projects and name != NO_PROJECT:
+                if project.path in checked:
+                    continue
+                checked.add(project.path)
             pid = None if name == NO_PROJECT else app.project_id(project.path)
-            modes = {peer in project.full_access_peers for peer in project.peers}
             for full_access in sorted(modes):
                 app.start(project.path, pid, project.read_only_shell,
                           full_access=full_access, ephemeral=True)
@@ -53,6 +66,7 @@ def doctor(settings, client):
 
 
 def preview(settings, client):
+    current = settings
     for mid in client.pending():
         req = client.read(mid)
         if not req:
@@ -60,12 +74,20 @@ def preview(settings, client):
             continue
         status = client.status(mid)
         name, _ = parse_task(req.text)
-        policy = settings.policy(name)
+        if (settings.allow_all_local_projects and current.discovered_projects is None
+                and name and not name.startswith(CLOUD)
+                and ineligible(settings, req, status) in (None, "disabled")):
+            current = routing_settings(settings, name, AppServer)
+        action = decision(current, req, status)
+        if action == "classify_project":
+            name = PENDING_PROJECT
+        policy = current.policy(name)
         show(id=mid, peer=req.peer, dns_name=req.dns_name, wake=req.wake,
              project=name, state=status.state,
-             full_access=bool(isinstance(policy, Project) and req.peer == status.peer
-                              and req.peer in policy.full_access_peers),
-             action=decision(settings, req, status))
+             full_access=None if name == PENDING_PROJECT else bool(
+                 isinstance(policy, Project) and req.peer and req.peer == status.peer
+                 and policy.full_access(req.peer)),
+             action=action)
 
 
 def serve(worker, interval, once):

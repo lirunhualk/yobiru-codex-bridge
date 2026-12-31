@@ -1,6 +1,6 @@
 # Yobiru Codex Bridge
 
-在 Windows 用户登录后常驻，定期从本机 [Yobiru](https://github.com/chekusu/yobiru) 收件箱提取带跟踪的任务。默认在本机创建指定项目或无项目的 Codex App 线程。开启云端执行后，所有通过 Yobiru 接收端验证的 agent 都能指定当前账号可用的 Codex Cloud 环境开发。每个请求只提交一次模型任务，执行进度和结果沿原请求返回。普通消息、回执、过期请求和已在执行的任务不会启动模型。
+在 Windows 用户登录后常驻，定期从本机 [Yobiru](https://github.com/chekusu/yobiru) 收件箱提取带跟踪的任务。默认在本机创建指定项目或无项目的 Codex App 线程。开启云端执行后，所有通过 Yobiru 接收端验证的 agent 都能指定当前账号可用的 Codex Cloud 环境开发。每个请求最多提交一次正式任务，可选用一次临时只读分类来选择本地项目。执行进度和结果沿原请求返回。普通消息、回执、过期请求和已在执行的任务不会启动新任务。
 
 ```text
 Yobiru 接收端 → 本机收件箱 → Bridge ┬→ Codex App Server → 本机线程
@@ -27,9 +27,9 @@ if (-not (Test-Path -LiteralPath .\bridge.toml)) {
 python -m yobiru_bridge projects
 ```
 
-1. 编辑 `bridge.toml`。核对 `yobiru_cli` 和 `yobiru_home`，把每个项目的 `path` 改成上一步列出的实际根目录。项目别名使用小写英文、数字、下划线或连字符。找不到项目或有多个匹配时，Bridge 不会猜测目录。
+1. 编辑 `bridge.toml`。核对 `yobiru_cli` 和 `yobiru_home`。可按下文开启所有本地项目的统一授权并省略项目表。默认按项目授权时，把每个项目的 `path` 改成上一步列出的实际根目录。项目别名使用小写英文、数字、下划线或连字符。找不到项目或有多个匹配时，Bridge 不会猜测目录。
 2. 保持 `allow_replies = false`，运行 `python -m yobiru_bridge preview`。它显示待处理的跟踪请求及路由判断，省略正文，不调用模型、不回复、不确认。可用一条有项目头的测试请求核对身份。
-3. 独立核对发件设备，把输出中的 **peer** 原样填入对应项目的 `peers`。该设备也能发起无项目任务。pull 一般是 `node:` 开头的稳定身份，push 通常为完整设备域名。不能用来信正文、显示名、`from_agent` 或通配符授权。
+3. 按项目授权时，独立核对发件设备，把输出中的 **peer** 原样填入对应项目的 `peers`。该设备也能发起无项目任务。pull 一般是 `node:` 开头的稳定身份，push 通常为完整设备域名。不能用来信正文、显示名、`from_agent` 或通配符授权。
 4. 确定允许这些设备触发本地模型、消耗额度并收到结果后，设 `allow_replies = true`。再次预览，检查所有仍有效的旧请求。启动后符合条件的存量任务也会执行。
 
 ```powershell
@@ -39,7 +39,34 @@ python -m yobiru_bridge doctor
 
 `doctor` 检查本机接收配置、Codex 登录、项目绑定和各路由实际使用的沙箱。它创建临时线程进行检查，不发起模型回合。未开启回复时检查会返回非零退出码，防止误安装。可以用 `python -m yobiru_bridge --config <路径> doctor` 指定其他配置文件。
 
-### 任务格式
+### 自动发现和统一授权本地项目
+
+在 `bridge.toml` 首个表之前设置。两个选项默认均为 `false`，可独立启用。
+
+```toml
+allow_all_local_projects = true
+codex_project_routing = true
+```
+
+**开启 `allow_all_local_projects` 后，所有通过 Yobiru 接收端验证的发送者均可对所有已登记的本机 Codex 项目使用完整权限。** 包括新添加的项目和原有只读项目。Bridge 仍核对收件端、设备身份、请求账本和期限，忽略本地项目的设备权限列表。完整权限允许以当前 Windows 用户身份读写项目外文件、执行命令和联网，无需逐次确认。仅在信任接收端放行的全部设备时启用。云环境与无项目任务仍按原有配置授权。
+
+Bridge 在分派前读取 Codex App 项目列表，按项目名、根目录末级名称及可选的既有别名匹配，忽略大小写。只接受符合别名规则、唯一指向已登记目录的名称。多根项目可以指定具体根目录名。显示名无法唯一定位根目录时，请改用根目录名。消息和分类模型都不能指定任意路径。关闭此选项后恢复按项目授权。
+
+### 自然语言选择本地项目
+
+开头直接写明项目与操作即可。下列写法会在创建正式线程前选定项目，整段要求原样交给该项目的 Codex 线程，无需额外调用模型。
+
+```text
+请在本机的 sample-app 项目中开发导出功能。不要使用云环境。
+在本地的 sample-app 仓库里修复测试。
+In the sample-app project, add tests for exporting files.
+```
+
+开启 `codex_project_routing` 后，更自由的表达（如「需要开发导出功能，代码放到 sample-app 里」）可额外消耗一次模型调用。Bridge 只取首行前 512 个字符，在其中查找工作意图和完整项目别名。临时无项目线程仅收到这段文字和已授权的候选别名，只读、无项目工作区、无命令行和 Web 搜索，不接收附件。它只能选一个候选或放弃。普通提及不会直接绑定项目。未触发分类或明确路由的普通任务沿用无项目规则。
+
+`preview` 显示 `classify_project` 和「待确认」时不会调用模型。正式处理时，超时、分类结果不明确或分类中途重启均返回 `blocked`，可另发带项目头的请求。选定项目后，Bridge 记录别名并复查授权、项目 ID 和工作目录，再执行原始任务。重启后不重复分类，已提交的任务仍按原线程和回合恢复。
+
+### 固定格式与无项目任务
 
 对端发送跟踪请求，目标 agent 与配置一致，有效唤醒级别为 `batch` 或 `now`。已列入任一项目 `peers` 的设备可以直接发正文，例如「请查明天的天气并附上来源」。Bridge 会新建无项目线程，使用专用工作目录，不挂载项目工作区，默认不开启命令行。此时 `preview` 和 `status` 显示 `无项目`，执行记录的 `project_id` 为空。
 
@@ -59,7 +86,7 @@ project: agent_eval
 请只回复 BRIDGE-OK。
 ```
 
-指定项目时只检查对应项目的 `peers`。项目头格式错误、未知项目或未授权设备的请求保留待处理，不会转为无项目任务。任务正文不能为空，即使带附件也需要写明任务。
+默认只检查对应项目的 `peers`。项目头格式错误、明确指定了未知项目、目标冲突或设备未获授权的请求保留待处理，不会转为无项目任务。任务正文不能为空，即使带附件也需要写明任务。
 
 ### 通过 Yobiru 指定云环境开发
 
@@ -99,11 +126,11 @@ Bridge 把清单中的文件名、大小和本机路径传给 Codex。小型 UTF
 
 ### 搜索与本机权限
 
-所有 Bridge 新建的本机线程都设置 `web_search = "live"`，可用 [Codex 内置 Web 搜索](https://developers.openai.com/codex/agent-approvals-security/)查询公开信息。实时问题要求核对来源，无法核实时应返回 `blocked`。搜索词会发送到外部服务。Bridge 提示模型仅使用公开关键词，避免发送本地文件内容、内部地址和凭据。提示无法保证阻止泄露，请仅授权可信设备，并使用不含敏感资料的账号和环境。
+Bridge 新建的本机正式任务线程设置 `web_search = "live"`，可用 [Codex 内置 Web 搜索](https://developers.openai.com/codex/agent-approvals-security/)查询公开信息。实时问题要求核对来源，无法核实时应返回 `blocked`。搜索词会发送到外部服务。Bridge 提示模型仅使用公开关键词，避免发送本地文件内容、内部地址和凭据。提示无法保证阻止泄露，请仅授权可信设备，并使用不含敏感资料的账号和环境。
 
 默认使用只读沙箱并关闭命令行。按项目设 `read_only_shell = true` 可开启断网的只读命令行。**只读命令仍可能读取项目外的本机文件**。无项目任务不继承项目权限。
 
-需要完整权限时，在本机 `bridge.toml` 中单独列出可信设备。两个列表默认均为空。
+使用按项目授权模式时，在本机 `bridge.toml` 中单独列出需要完整权限的可信设备。两个列表默认均为空。
 
 - 顶层 `no_project_full_access_peers` 仅用于无项目任务，必须写在第一个项目表之前。设备须已列入至少一个项目的 `peers`。
 - 各 `[projects.<别名>]` 下的 `full_access_peers` 仅用于该项目，必须是该项目 `peers` 的子集。匹配时优先于 `read_only_shell`。

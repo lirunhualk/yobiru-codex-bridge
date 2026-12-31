@@ -40,12 +40,22 @@ class Journal:
     def get(self, mid):
         return self.db.execute("SELECT * FROM jobs WHERE id=?", (mid,)).fetchone()
 
-    def claim(self, mid, fingerprint, project):
+    def claim(self, mid, fingerprint, project, *, classifying=False):
         with self.db:
             self.db.execute("""
                 INSERT INTO jobs(id,fingerprint,project,phase,updated)
-                VALUES(?,?,?,'preparing',?)
-            """, (mid, fingerprint, project, int(time.time())))
+                VALUES(?,?,?,?,?)
+            """, (mid, fingerprint, project, "classifying" if classifying else "preparing",
+                  int(time.time())))
+
+    def select_project(self, mid, project):
+        with self.db:
+            cursor = self.db.execute("""
+                UPDATE jobs SET project=?, phase='preparing', updated=?
+                WHERE id=? AND phase='classifying'
+            """, (project, int(time.time()), mid))
+            if cursor.rowcount != 1:
+                raise RuntimeError("No pending project selection")
 
     def save(self, mid, phase, **fields):
         if not fields.keys() <= {"project_id", "thread_id", "turn_id", "outcome", "result"}:
